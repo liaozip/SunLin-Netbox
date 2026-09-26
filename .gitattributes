@@ -1,0 +1,22 @@
+# ═══════════════════════════════════════════════════════════════════════════
+#  SunLin-Netbox · 行尾与二进制声明
+# ═══════════════════════════════════════════════════════════════════════════
+#  为什么需要这个文件：
+#    本项目在 Windows 上开发，但要交叉构建 Linux（4 架构）并在 macOS runner 上
+#    由 GitHub Actions 构建。若行尾随开发机走，CI 上的 shell 脚本、workflow YAML
+#    与 Rust 源码会出现 CRLF，徒增噪声且偶发问题（如 heredoc、脚本解析）。
+#    → 统一按 **LF 存储**，检出行为由此文件决定，任何人 clone 结果一致。
+
+* text=auto eol=lf
+
+# PowerShell 脚本保持 CRLF：Windows 工具链的既有习惯，避免部分老编辑器误判。
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制资源必须显式声明 —— 一旦被当作文本做行尾转换，文件即静默损坏。
+#   logo.rgba 是裸 RGBA 像素（含 0x0D/0x0A 字节），风险最高。
+*.ico  binary
+*.png  binary
+*.rgba binary
+*.exe  binary

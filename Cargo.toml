@@ -1,0 +1,79 @@
+[package]
+name = "netbox"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "NetBox - Cross-platform network toolbox (Ping / latency monitor / MAC & OUI discovery / Port scan / Share discovery / Service discovery)"
+license = "MIT"
+authors = ["佛山市燊霖数智科技有限公司"]
+readme = "README.md"
+
+[dependencies]
+# 仅启用 glow 后端：不拉入 wgpu / naga 整棵依赖树，编译更快、静态单文件体积更小。
+# x11 / wayland 仅在 Linux 目标生效；Windows / macOS 上为空特性。
+eframe = { version = "0.36.2", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "x11",
+    "wayland",
+] }
+# egui 必须声明为**直接依赖**才能 `use egui::...`。
+# eframe 只是 `pub use egui`，若此处不声明，界面层任何 `egui::` 路径都无法解析。
+# 版本与 eframe 内部的 egui 完全一致（0.36.2），cargo 会统一到同一个 crate 实例；
+# egui 的 default 特性仅 `default_fonts`，已被 eframe 的同名特性开启，因此不引入额外依赖。
+egui = "0.36.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+# 注意：必须保持 unwind —— 扫描不可信网络数据依赖 catch_unwind 做故障隔离。
+panic = "unwind"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 1
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  vendored 补丁：rustix 构建探测中的 stdin 管道
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# 【症状】在带**进程沙箱注入**的 Windows 宿主上（进程内被注入沙箱 DLL，常见于
+# 企业管控 / 安全沙箱环境），cargo 构建会以如下形式失败：
+#
+#     error: failed to run custom build command for `rustix v1.1.5`
+#     panicked at rustix-1.1.5/build.rs:276:
+#     called `Result::unwrap()` on an `Err` value:
+#     Os { code: 231, kind: Uncategorized, message: "所有的管道范例都在使用中。" }
+#
+# 其中 code 231 = ERROR_PIPE_BUSY。
+#
+# 【根因】rustix 的 build.rs 用 `can_compile()` 探测编译器能力，做法是
+# **为子进程创建 stdin 管道**（`Stdio::piped()`），再把待测源码写进去。
+# 实测在该环境下：**为子进程创建 stdin 管道恒定失败 ERROR_PIPE_BUSY(231)，
+# 而 stdout / stderr 管道完全正常**。因此 cargo 派生 build script（只用
+# stdout/stderr 管道）成功，build script 再派生 rustc（需要 stdin 管道）必然
+# 失败，整棵依赖图一句都编译不出来。
+#
+# 【补了什么】只改两处 vendor 内 build.rs 的 `can_compile`：
+# 把待测源码写入临时文件、以**文件路径**作为 rustc 输入，stdin 置为 null，
+# 输出同样落到临时文件。语义与上游完全等价（rustc 读 `-` 与读一个 .rs 文件
+# 结果相同），不改变任何 cfg 输出与运行时行为。
+#
+# 【为什么不能用环境变量 / 工具链绕开】失败发生在 build script 自身创建管道时，
+# 任何 RUSTFLAGS / 环境变量都够不着；而"另起一个干净进程"的通道（计划任务、
+# WMI、服务）在受管控主机上普遍被安全策略列入黑名单。
+#
+# 【对正常环境的影响】无。补丁是等价实现，CI 与普通开发机照常构建。
+#
+# 【为什么是两个条目】依赖树里同时存在两个不兼容的 rustix 主版本：
+#   rustix 1.1.5    ← calloop 0.14 / smithay-client-toolkit 0.20 / wayland-backend 0.3.17
+#   rustix 0.38.44  ← winit 0.30 → calloop 0.13 / smithay-client-toolkit 0.19.2
+# 二者 build.rs 的同名函数都存在该问题，故需分别指向各自的 vendor 副本
+# （patch 表以 `package` 键指向同一 crate 名的不同版本）。
+[patch.crates-io]
+rustix = { path = "vendor/rustix" }
+rustix-0-38 = { package = "rustix", path = "vendor/rustix-038" }
