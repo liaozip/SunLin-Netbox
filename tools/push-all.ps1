@@ -68,15 +68,17 @@ try {
     foreach ($p in $plan) {
         Write-Host ("→ 推送到 {0} ({1}) ..." -f $p.Name, $p.Remote) -NoNewline
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        # 慢链路上 2 MiB 就会 408，故放宽低速阈值（详见项目记忆）
-        $out = & git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=600 push $p.Remote $branch 2>&1 | Out-String
+        # ⚠ 这里**不要**用 `2>&1 | Out-String` 捕获输出：git 把进度写 stderr，
+        # 而本脚本 `$ErrorActionPreference = 'Stop'`，一旦捕获就会把正常进度
+        # 当成 NativeCommandError 抛出，让成功的推送被误判为失败（已踩过一次）。
+        # 直接让 git 自己打印，只用退出码判断即可。
+        & git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=600 push $p.Remote $branch
         $code = $LASTEXITCODE
         $sw.Stop()
         if ($code -eq 0) {
             Write-Host (" 完成 ({0}ms)" -f [int]$sw.Elapsed.TotalMilliseconds) -ForegroundColor Green
         } else {
-            Write-Host " 失败" -ForegroundColor Red
-            Write-Host $out
+            Write-Host " 失败（退出码 $code）" -ForegroundColor Red
             Write-Host "✗ 已在 $($p.Name) 侧停止；另一侧**未推送**，两边现在不一致，请修复后重跑本脚本。" -ForegroundColor Red
             exit $code
         }
