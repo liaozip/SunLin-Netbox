@@ -21,3 +21,11 @@
 netbox-selfcheck.txt
 *.old.exe
 *.new.exe
+
+# ── CI workflow（暂缓入库）──
+# GitHub 要求凭据具备 `workflow` scope 才能创建/更新 `.github/workflows/*`，
+# 当前 token 不具备，推送会被整仓拒绝
+# （refusing to allow an OAuth App to create or update workflow ... without 'workflow' scope）。
+# 文件一直保留在工作区，只是不入版本库；待主公在网页端添加或重授权后，
+# 删掉本节两行即可正常入库。加这条是为了避免每次 `git add -A` 又把它带上。
+/.github/workflows/
