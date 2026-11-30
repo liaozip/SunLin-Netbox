@@ -4,18 +4,28 @@
 > 佛山市燊霖数智科技有限公司 · MIT License
 > Rust 1.85+ / egui + eframe 0.36.2（glow / OpenGL 后端）
 
+**九项网络运维能力装进一个绿色可执行文件**：存活探测、路由跟踪、时延监测、
+MAC 与厂商发现、端口扫描、共享发现、服务发现、子网计算、Telnet / SSH 远程会话。
+不打包 WebView、不依赖 OpenSSL、不需要安装运行库 —— 拷贝过去双击就能跑。
+
+![总览仪表盘](docs/screenshots/01-dashboard.png)
+
 ---
 
-## 一、六项核心功能
+## 一、九项功能视图
 
-| 模块 | 能力 | 实现要点 | 提权 |
+| 视图 | 能力 | 实现要点 | 提权 |
 |---|---|---|---|
-| **Ping** | ICMP / **ICMPv6** 存活探测、多采样取最优 RTT、TTL、可选 PTR 反解 | 原始 ICMP 套接字 + 载荷魔数校验（区分本进程回包）；ICMP 全灭时自动 **TCP 握手兜底**。v6 走 `Icmp6SendEcho2`（Windows）/ `AF_INET6 + IPPROTO_ICMPV6`（Unix，校验和含伪首部），`SourceAddress` 由 `connect()` 探测本机源地址获得 | ICMP 需管理员 / root |
+| **总览** | 全局态势：存活主机 / MAC 命中 / 开放端口 / 共享 / 服务指纹 / 资产台账 六块聚合，外加网络态势雷达、时延曲线、端口分布、厂商 TOP | 全部由 `egui::Painter` 直接绘制，零图表库依赖 | 否 |
+| **Ping**（含**路由跟踪**子视图） | ICMP / **ICMPv6** 存活探测、多采样取最优 RTT、TTL、可选 PTR 反解；同一底座上提供**逐跳路由跟踪** | 原始 ICMP 套接字 + 载荷魔数校验（区分本进程回包）；ICMP 全灭时自动 **TCP 握手兜底**。v6 走 `Icmp6SendEcho2`（Windows）/ `AF_INET6 + IPPROTO_ICMPV6`（Unix，校验和含伪首部），`SourceAddress` 由 `connect()` 探测本机源地址获得 | ICMP 需管理员 / root |
+| ↳ **路由跟踪** | 逐跳 TTL 探测、三态标注（中继 / 到达 / 超时）、时延条形图、中间跳 PTR 反解 | 自研 ICMP 逐跳：Windows `IcmpSendEcho` + `IP_OPTION_INFORMATION.ttl`，Unix DGRAM/RAW 套接字 + `IP_TTL` / `IPV6_UNICAST_HOPS`；**判定本机逐跳不可用时自动回落系统 `tracert` / `traceroute`**，并在日志中明示数据来源，绝不让人误以为那张表一定来自自研实现 | 同 Ping |
 | **长 Ping 监测** | 单 / 多目标**连续时延采样**，时延**折线图**、丢包率、抖动、连续丢包 | 每目标一条独立守护线程，按周期采样并经 `mpsc` 单向上报；界面自绘多目标叠加折线（右侧对齐时间窗、丢包以红色基线刻度表示、跨断点不连假线） | 同 Ping（TCP 兜底可关闭提权要求） |
 | **MAC 发现** | 主机 ↔ MAC ↔ 网卡厂商（OUI）映射 | 先免提权发探测把系统邻居表"喂"起来，再一次性读表：**ARP** 走 Windows `GetIpNetTable` / Linux `/proc/net/arp`（回退 `ip neigh`）/ macOS `arp -an`；**IPv6 无 ARP，改读 NDP 邻居表** —— Windows `netsh interface ipv6 show neighbors` / Linux `ip -6 neigh` / macOS `ndp -an` | 否 |
 | **端口扫描** | TCP 全连接扫描，6 档预设（常用 24 / Top 100 / 1–1024 / 1–10000 / 全端口 / 自定义） | 高并发（默认 128 路）+ 短超时（默认 600 ms）；仅入库「开放 / 过滤」，关闭端口不占内存 | 否 |
 | **共享发现** | NetBIOS 名称、SMB 方言与安全基线、共享目录枚举 | 三层递进：NBSTAT(UDP 137) → SMB2 NEGOTIATE(TCP 445，回退 139) → `net view` / `smbclient` | 否 |
 | **服务发现** | 端口指纹识别 + 广播式服务自宣告发现 | 协议感知探针（HTTP HEAD / TLS ClientHello / Redis INFO / Memcached stats / RDP X.224 / SNMP GetRequest），未收录端口退化为 banner 抓取；SSDP(UDP 1900) + mDNS(UDP 5353，置 QU 位走单播应答) | 否 |
+| **子网计算器** | 掩码 / 通配符、网络号 / 广播、可用范围、地址总数、分类与用途标签、PTR、**二进制分解**、归属判断、**子网划分表** | 纯本地算术，**不发任何报文**。IPv6 地址总数走**十进制大数字符串**（`1u128 << 128` 会溢出）；`/31` 点对点两端均可用、`/32` 单主机 —— 按 RFC 判定，不教条地用「总数 − 2」 | 否 |
+| **远程会话** | Telnet / SSH 交互式终端：彩色输出、宽字符对齐、行编辑、历史、滚动回看、整屏导出 | **自研协议栈、零依赖**。Telnet：IAC 协商（只被动回应，避免与老旧设备互相试探）。SSH2：`curve25519-sha256` + `ssh-ed25519` + `aes*-ctr` + `hmac-sha2-*-etm`，密码学原语（SHA-256/512、HMAC、AES-CTR、X25519、Ed25519 验签）全部自研并以官方向量验证；主机密钥走 **TOFU**（首次记录、变更即中止） | 否 |
 
 ### 长 Ping 监测要点
 
@@ -111,13 +121,62 @@ fe80::1%WLAN                  作用域亦可写接口名
 
 ## 五、界面
 
-- 左侧导航 + 顶部操作栏 + 底部状态栏；右侧为可收起的设置抽屉，日志为可收起的底部面板。
+- 左侧导航分「探测」「工具」两组，顶部操作栏 + 底部状态栏；右侧为可收起的设置抽屉，日志为可收起的底部面板。
 - 全部图形（雷达扫描图、时延折线、端口热度矩阵、状态环图、厂商分布柱状、进度条、霓虹按钮）均由 `egui::Painter` **直接绘制**，未引入任何第三方图表库 —— 因此不存在图表库与 egui 版本异源的风险。
 - 中文字体在运行期自动探测并注册（CJK 字体族置于首位）。
+- 终端渲染按样式**分段合并**绘制（100×30 的网格不会逐格调用），宽字符占两格、UTF-8 跨包补齐、滚动回看均由自研终端模型保证。
+
+### 截图
+
+> 以下截图均由程序自带的 `--screenshot` 模式生成（`ViewportCommand::Screenshot` 从帧缓冲原样回读），
+> 与用户实际看到的界面**完全一致**。为保证可复现，生成时**不伪造任何扫描结果** ——
+> 表格保持空态，图片只用于展示版式、配色与控件形态。
+
+**总览** — 六块状态聚合 · 网络态势雷达 · 时延曲线 · 端口分布 · 厂商 TOP
+
+![总览](docs/screenshots/01-dashboard.png)
+
+**Ping 存活探测** — 目标表达式、多次采样取最优 RTT、TTL 与 PTR 反解
+
+![Ping 存活探测](docs/screenshots/02-ping.png)
+
+**路由跟踪**（Ping 模块内的子视图）— 逐跳地址、时延条形图、中继/到达/超时三态
+
+![路由跟踪](docs/screenshots/03-trace.png)
+
+**长 Ping 监测** — 多目标连续采样、叠加折线、丢包与抖动统计
+
+![长 Ping 监测](docs/screenshots/04-monitor.png)
+
+**MAC 地址发现** — ARP / NDP 邻居表解析与 OUI 厂商识别
+
+![MAC 地址发现](docs/screenshots/05-mac.png)
+
+**端口扫描** — TCP 全连接、六档预设、并发与超时可调
+
+![端口扫描](docs/screenshots/06-port.png)
+
+**共享发现** — NetBIOS 名称、SMB 方言与安全基线、共享目录
+
+![共享发现](docs/screenshots/07-share.png)
+
+**服务发现** — 协议指纹、版本识别、SSDP / mDNS 广播发现
+
+![服务发现](docs/screenshots/08-service.png)
+
+**子网计算器** — 掩码换算、网段归属、可用范围、二进制分解、子网划分
+
+![子网计算器](docs/screenshots/09-subnet.png)
+
+**远程会话** — Telnet / SSH 交互式终端（内建自研协议栈）
+
+![远程会话](docs/screenshots/10-remote.png)
+
+### 快捷键
 
 | 快捷键 | 作用 |
 |---|---|
-| `F5` | 开始扫描 / 开始监测 |
+| `F5` | 开始扫描 / 开始监测 / 连接会话（随当前视图） |
 | `Esc` | 中断当前扫描 / 停止监测 |
 
 ---
@@ -331,6 +390,33 @@ build.rs             仅 Windows 生效：嵌入图标与 VERSIONINFO
   build.yml          Windows + Linux 四架构 + macOS 双架构 构建、核验与 tag 发布
 ```
 
+**2026-09 新增模块**（子网计算器 / 路由跟踪 / Telnet / SSH）：
+
+```text
+src/core/crypto/     自研密码学原语（零第三方依赖，官方向量验证）
+  sha2.rs            SHA-256 / SHA-512（FIPS 180-4）
+  hmac.rs            HMAC-SHA256 / HMAC-SHA512 + 常数时间比较
+  aes.rs             AES-128/192/256 与 CTR 流模式（FIPS-197 / NIST SP800-38A）
+  x25519.rs          Curve25519 素域算术 + Montgomery 阶梯（RFC 7748）
+  ed25519.rs         Ed25519 验签（RFC 8032）
+src/core/ssh/        自研 SSH2 协议栈
+  wire.rs            SSH 二进制类型编解码（RFC 4251）
+  transport.rs       版本协商 / KEXINIT / curve25519-sha256 / 记录层（ETM）
+  auth.rs            password 与 keyboard-interactive 认证
+  client.rs          会话线程：握手 → 认证 → 通道 → 数据泵
+  known_hosts.rs     主机密钥 TOFU 指纹记录
+  rand.rs            系统熵源（/dev/urandom、Windows BCryptGenRandom）
+src/core/term.rs     终端模型（VT100/ANSI 子集、宽字符、行编辑、滚动窗口）
+src/core/session.rs  Telnet / SSH 共用的事件与输入类型
+src/core/remote.rs   远程会话状态机
+src/scan/telnet.rs   Telnet 会话引擎（IAC 选项协商）
+src/scan/ttl.rs      TTL 逐跳探测原语（Windows 与 Unix 双实现）
+src/scan/trace.rs    路由跟踪引擎（ICMP 优先，系统命令兜底）
+src/gui/shot.rs      `--screenshot` 文档截图模式
+tools/ssh-fixture-server.js  本机 SSH 夹具服务端（离线回归握手，不依赖外网）
+tools/shot-to-png.js         BMP → PNG 转换（README 配图流水线）
+```
+
 **分层约定**：`core` 与 `scan` 不含任何 GUI 依赖；扫描线程只向 `mpsc` 通道单向写事件，界面层在每帧统一 `drain()` 消费，二者完全解耦。长 Ping 由独立的 `drain_monitor()` 消费，与扫描通道分离，避免两种事件形状互相污染。
 
 **双栈约定（IPv4 / IPv6）**：地址族分派**只允许出现在两处** —— 地址模型 `core::addr`（`NetAddr` 及其 `scope` 字段）与探测层 `scan::ping`（ICMP 与 ICMPv6 的系统调用差异）。其余模块 —— 目标解析、调度、端口 / 服务 / 共享发现、邻居表（ARP/NDP）、长 Ping、导出、界面 —— **一律只使用 `NetAddr`**，不再出现 `Ipv4Addr` 分支。新增探测能力时若在别处又写了一次 `is_ipv4()` 分派，即为违反本约定；改动 `scan/`、`sys/` 后必须对**全部 7 个目标**（win-gnu、4×linux-gnu、2×apple-darwin）执行 `cargo check`，否则被 `#[cfg]` 隐藏的编译缺陷会静默遗留。
@@ -359,6 +445,11 @@ build.rs             仅 Windows 生效：嵌入图标与 VERSIONINFO
 9. **不支持 Windows 7**：egui/eframe 依赖的 winit 需 Windows 10 及以上。
 10. **macOS 产物需在 macOS 上构建**（Apple SDK 无法跨平台获取），本仓库以 CI 覆盖。
 11. **Linux 产物是 glibc 动态链接**，不是全静态：需要目标机具备对应架构的 glibc（下限见表）与图形运行库。这是 dlopen 的硬性要求，非取舍。
+12. **SSH 目前只支持口令 / 键盘交互式认证，公钥认证尚未实现**。若服务器仅允许 `publickey`（现代发行版的常见默认），连接会被服务端明确拒绝并给出原因，**不会伪装成网络故障**。公钥认证（含 ssh-agent）在路线图中。
+13. **SSH 加密私钥（带口令）暂无法解析**：其 KDF 是 `bcrypt_pbkdf`，核心为 Blowfish 的 1042 个固定常量；为零依赖约束所限暂不实现。请使用未加密私钥，或改用口令认证。
+14. **SSH 算法集刻意保持最小**：`curve25519-sha256` / `ssh-ed25519` / `aes{128,192,256}-ctr` / `hmac-sha2-{256,512}-etm`（**仅 ETM 变体**）。对端不支持时明确报错，**绝不静默降级到较弱算法**；压缩仅 `none`。
+15. **远程会话对全屏 TUI 程序支持有限**：未实现滚动区域（`CSI r`）与备用屏语义，`vim` / `htop` 之类会退化为逐行输出；登录、查看配置、执行命令不受影响。
+16. **Telnet 是明文协议**：口令与数据在链路上可见，程序会在会话日志中明确提示；生产环境请改用 SSH。
 
 ---
 

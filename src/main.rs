@@ -42,11 +42,27 @@ fn main() {
                 emit(&self_check_text(&report));
                 return;
             }
+            // 文档截图模式：依次切换各功能页、回读帧缓冲并落盘（详见 `gui::shot`）。
+            // 不对外宣传，但它是 README 配图的**唯一可复现来源** ——
+            // 手工截屏既无法重现同一版式，也会随代码改动悄悄过期。
+            "--screenshot" => {
+                let dir = args
+                    .get(1)
+                    .cloned()
+                    .unwrap_or_else(|| "screenshots".to_string());
+                let p = std::path::PathBuf::from(dir);
+                if let Err(e) = std::fs::create_dir_all(&p) {
+                    emit(&format!("无法创建截图目录 {}：{e}\n", p.display()));
+                    return;
+                }
+                run_gui(Some(p));
+                return;
+            }
             _ => {}
         }
     }
 
-    run_gui();
+    run_gui(None);
 }
 
 /// 输出文本：既打到标准输出，也**落盘一份**。
@@ -85,7 +101,8 @@ fn usage() -> String {
     )
 }
 
-fn run_gui() {
+/// 启动图形界面。`shot` 为 `Some(dir)` 时进入文档截图模式。
+fn run_gui(shot: Option<std::path::PathBuf>) {
     // 窗口标题使用产品全称，便于在任务栏 / 任务管理器中辨识厂商归属。
     let title = format!("{} · {}", core::types::APP_NAME, core::types::APP_SHORT);
     let options = eframe::NativeOptions {
@@ -106,7 +123,10 @@ fn run_gui() {
     let result = eframe::run_native(
         core::types::APP_SHORT,
         options,
-        Box::new(|cc| Ok(Box::new(gui::app::NetBoxApp::new(cc)) as Box<dyn eframe::App>)),
+        Box::new(move |cc| {
+            Ok(Box::new(gui::app::NetBoxApp::new_with_shot(cc, shot.clone()))
+                as Box<dyn eframe::App>)
+        }),
     );
 
     if let Err(e) = result {

@@ -1,7 +1,13 @@
 pub mod addr;
+pub mod crypto;
 pub mod export;
 pub mod monitor;
+pub mod remote;
 pub mod scheduler;
+pub mod session;
+pub mod ssh;
+pub mod subnet;
 pub mod target;
+pub mod term;
 pub mod timefmt;
 pub mod types;

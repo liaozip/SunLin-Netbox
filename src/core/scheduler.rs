@@ -35,6 +35,10 @@ pub enum Event {
         rtt_ms: Option<f32>,
         ttl: Option<u8>,
     },
+    /// 路由跟踪的单跳结果（由 `scan::trace` 的作业线程上报）。
+    Trace(crate::scan::trace::TraceHop),
+    /// 远程会话（Telnet / SSH）的事件帧：终端数据、状态、诊断与关闭。
+    Session(crate::core::session::SessionEvent),
     Finished { cancelled: bool, elapsed_ms: u128, error: Option<String> },
 }
 
@@ -269,9 +273,11 @@ pub fn default_stages(module: Module, settings: &Settings) -> Vec<StageKind> {
             }
             s
         }
-        // 长 Ping 由 `scan::latency` 的常驻引擎接管，正常路径不会走到流水线；
-        // 这里给一个安全兜底阶段，避免空阶段集触发「目标集合为空」误判。
-        Module::Monitor => vec![StageKind::Ping],
+        // 以下三个模块由各自的引擎接管，正常路径都不会走到流水线：
+        // 长 Ping 走 `scan::latency`；子网计算器是**纯本地算术**，不发任何报文；
+        // 远程会话走 `scan::telnet` 与 `core::ssh::client`。
+        // 统一给一个安全兜底阶段，避免空阶段集触发「目标集合为空」误判。
+        Module::Monitor | Module::Subnet | Module::Remote => vec![StageKind::Ping],
     }
 }
 

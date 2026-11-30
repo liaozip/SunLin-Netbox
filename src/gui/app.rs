@@ -12,13 +12,30 @@ use egui::{Align2, Color32, CornerRadius, Margin, Rect, Sense, Ui, pos2, vec2};
 
 use crate::core::export::{self, ExportOptions};
 use crate::core::monitor::MonitorState;
+use crate::core::remote::RemoteState;
 use crate::core::scheduler::{self, ActiveJob, Event, PipelineRequest, StageKind};
+use crate::core::session::SessionKind;
+use crate::core::ssh::client::{self as ssh_client, SshRequest};
 use crate::core::target::{self, TargetSet};
 use crate::core::types::*;
 use crate::gui::draw::{self, Blip};
 use crate::gui::{brand, theme, views, widgets};
 use crate::scan::latency::MonitorRequest;
+use crate::scan::telnet::{self, TelnetRequest};
+use crate::scan::trace::{self, TraceRequest};
 use crate::sys::{self, LocalInfo};
+
+/// Ping 模块的两个子视图。
+///
+/// 路由跟踪在语义上属 Ping 家族（同一套 ICMP 底座、同一个目标输入框），
+/// 因此不新开顶层模块，而在模块内切换 —— 这也贴合运维的既有叫法：
+/// `ping` 与 `tracert` 本来就是一对。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PingTab {
+    #[default]
+    Ping,
+    Trace,
+}
 
 /// 顶栏/底栏的瞬时提示。
 pub struct Toast {
@@ -90,8 +107,42 @@ pub struct NetBoxApp {
     /// 叠加图中被单独选中的目标；`None` = 只显示叠加图。
     pub monitor_focus: Option<NetAddr>,
 
+    // ── 路由跟踪（Ping 模块的子视图）──
+    //
+    // 与一次性扫描**分开持有句柄**：跟踪是"针对单个目标的逐跳探测"，
+    // 与批量扫描的进度语义完全不同，混用会把底栏进度条打得一团糟。
+    pub ping_tab: PingTab,
+    /// 跟踪目标（同时接受 IP 与主机名 —— 复用目标解析器的单主机路径）
+    pub trace_expr: String,
+    pub trace_max_hops: u8,
+    pub trace_timeout_ms: u64,
+    pub trace_probes: u8,
+    pub trace_resolve: bool,
+    /// 强制使用系统 tracert / traceroute
+    pub trace_force_system: bool,
+    pub trace_job: Option<ActiveJob>,
+
+    // ── 子网计算器 ──
+    pub subnet_expr: String,
+    /// 划分目标前缀（文本形态；留空表示不划分）
+    pub subnet_split: String,
+    /// 已确认执行划分的前缀（点「切分」才生效，避免边打字边重算大表）
+    pub subnet_split_result: String,
+    /// 归属判断的对照地址
+    pub subnet_peer: String,
+
+    // ── 远程会话（Telnet / SSH）──
+    pub remote: RemoteState,
+    /// 终端区是否持有键盘焦点（点击终端区域获得）。
+    ///
+    /// 用显式标志而非 egui 的焦点系统：终端不是普通控件，需要"捕获全部按键"
+    /// 且不能与底部输入框互相抢焦点，自管一个布尔量最直白。
+    pub remote_focus: bool,
+
     // ── 交互反馈 ──
     pub toast: Option<Toast>,
+    /// 截图模式的状态（仅 `--screenshot` 启动时存在；见 `gui::shot`）
+    pub shot: Option<crate::gui::shot::ShotPlan>,
     pub last_export_path: String,
     pub selected_share: Option<usize>,
     /// 各明细表的筛选 / 排序状态，按表格分槽存放。
@@ -114,7 +165,15 @@ pub struct Tables {
 }
 
 impl NetBoxApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    /// 启动并可选地进入文档截图模式（`--screenshot`）。
+    ///
+    /// 截图模式复用同一个 `NetBoxApp`：只是把 `shot` 置为 `Some`，由 `ui()`
+    /// 每帧推进（切页 → 等布局稳定 → 回读帧缓冲 → 落盘 → 关闭窗口）。
+    /// 因此截出来的是**与用户完全相同的渲染路径**，不存在"专门美化过的假界面"。
+    pub fn new_with_shot(
+        cc: &eframe::CreationContext<'_>,
+        shot: Option<std::path::PathBuf>,
+    ) -> Self {
         let font_note = theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
         let logo = brand::install(&cc.egui_ctx);
@@ -158,10 +217,25 @@ impl NetBoxApp {
             monitor_job: None,
             monitor_expr: String::new(),
             monitor_focus: None,
+            ping_tab: PingTab::default(),
+            trace_expr: String::new(),
+            trace_max_hops: trace::MAX_HOPS_DEFAULT,
+            trace_timeout_ms: trace::TIMEOUT_DEFAULT_MS,
+            trace_probes: trace::PROBES_DEFAULT,
+            trace_resolve: true,
+            trace_force_system: false,
+            trace_job: None,
+            subnet_expr: String::new(),
+            subnet_split: String::new(),
+            subnet_split_result: String::new(),
+            subnet_peer: String::new(),
+            remote: RemoteState::default(),
+            remote_focus: false,
             toast: None,
             last_export_path: String::new(),
             selected_share: None,
             table: Tables::default(),
+            shot: shot.map(crate::gui::shot::ShotPlan::new),
         };
 
         // 默认把目标预填为本机所在 /24：开箱即可点「开始扫描」
@@ -332,6 +406,20 @@ impl NetBoxApp {
         // 长 Ping 模块的「主按钮」语义是启动/停止监测，不是跑一次性流水线
         if self.module == Module::Monitor {
             self.toggle_monitor();
+            return;
+        }
+        // 远程会话模块的「主按钮」是连接/断开
+        if self.module == Module::Remote {
+            if self.remote.connected() {
+                self.stop_remote();
+            } else {
+                self.start_remote();
+            }
+            return;
+        }
+        // 子网计算器是纯本地计算：没有"扫描"这回事，明确告知而不是静默空跑
+        if self.module == Module::Subnet {
+            self.info_info("子网计算器为纯本地计算，输入地址后结果即时呈现，无需启动扫描");
             return;
         }
         if self.scanning() {
@@ -613,6 +701,25 @@ impl NetBoxApp {
                 // 长 Ping 样本走独立的 drain_monitor 通道；此处若出现说明事件串了
                 // 作业，直接丢弃比污染扫描结果更安全。
                 Event::Latency { .. } => {}
+                // 路由跟踪的单跳结果直接入列：跟踪作业自成一体，
+                // 与主机台账（`hosts`）互不影响。
+                Event::Trace(h) => self.results.trace.push(h),
+                // 远程会话（Telnet / SSH）的事件：状态与诊断入日志，
+                // 终端字节由远程会话视图取用（Data 分支在视图层消费）。
+                Event::Session(ev) => {
+                    use crate::core::session::SessionEvent;
+                    match ev {
+                        SessionEvent::State(s) | SessionEvent::Note(s) => {
+                            self.push_log(LogLevel::Info, "SESSION", s)
+                        }
+                        SessionEvent::Closed { reason, ok } => self.push_log(
+                            if ok { LogLevel::Warn } else { LogLevel::Err },
+                            "SESSION",
+                            reason,
+                        ),
+                        SessionEvent::Data(d) => self.session_feed(&d),
+                    }
+                }
                 Event::Stage {
                     name,
                     total,
@@ -692,9 +799,22 @@ impl NetBoxApp {
     /// `scope = None` 导出全量报告；`Some(module)` 只导出该模块。
     pub fn export(&mut self, scope: Option<Module>) {
         let is_monitor = scope == Some(Module::Monitor);
+        let is_remote = scope == Some(Module::Remote);
+        let is_subnet = scope == Some(Module::Subnet);
         if is_monitor {
             if self.monitor.is_empty() {
                 self.info_warn("当前没有监测目标，无可导出的数据");
+                return;
+            }
+        } else if is_remote {
+            // 会话的"可导出"判据不是扫描结果，而是**有没有内容可留档**
+            if self.remote.notes.is_empty() && self.remote.text().trim().is_empty() {
+                self.info_warn("当前会话没有任何输出或诊断，无可导出的数据");
+                return;
+            }
+        } else if is_subnet {
+            if self.subnet_expr.trim().is_empty() {
+                self.info_warn("请先在子网计算器里输入「地址/前缀」");
                 return;
             }
         } else if !self.has_results() {
@@ -720,6 +840,12 @@ impl NetBoxApp {
             .to_string();
         let text = if is_monitor {
             export::render_monitor(&opts, &self.monitor)
+        } else if scope == Some(Module::Remote) {
+            // 远程会话与子网计算器的数据结构不在 `Results` 里（前者是终端与
+            // 诊断、后者是纯本地推导），因此各有专属渲染器。
+            export::render_session(&opts, &self.remote)
+        } else if scope == Some(Module::Subnet) {
+            export::render_subnet(&opts, &self.subnet_expr, &self.subnet_split_result)
         } else {
             export::render(scope, &opts, &self.results)
         };
@@ -773,6 +899,248 @@ impl NetBoxApp {
                 self.push_log(LogLevel::Err, "PRIV", e.clone());
                 self.info_err(e);
             }
+        }
+    }
+
+    // ───────────────────────── 路由跟踪（Ping 子视图）─────────────────────────
+
+    pub fn tracing(&self) -> bool {
+        self.trace_job.is_some()
+    }
+
+    /// 启动路由跟踪。
+    ///
+    /// 目标解析复用统一目标解析器（因此天然支持主机名、`%作用域` 的 IPv6、
+    /// `@列表文件`），但**只取第一个地址** —— 跟踪的语义是"一条路径"，
+    /// 多目标会得到互相穿插的跳表，毫无可读性。
+    pub fn start_trace(&mut self) {
+        if self.tracing() {
+            self.info_warn("跟踪已在进行中");
+            return;
+        }
+        let expr = self.trace_expr.trim().to_string();
+        if expr.is_empty() {
+            self.info_warn("请填写跟踪目标（IP 或主机名）");
+            return;
+        }
+        let ts = target::parse(&expr, 8);
+        let Some(ip) = ts.hosts.first().copied() else {
+            let why = ts
+                .warnings
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "无法解析该目标".to_string());
+            self.info_err(format!("跟踪目标无效：{why}"));
+            return;
+        };
+        if ts.hosts.len() > 1 {
+            self.info_info(format!(
+                "该表达式含 {} 个地址，本轮只跟踪第一个 {ip}",
+                ts.hosts.len()
+            ));
+        }
+        let req = TraceRequest {
+            target: ip,
+            max_hops: self.trace_max_hops,
+            timeout_ms: self.trace_timeout_ms,
+            probes_per_hop: self.trace_probes,
+            payload: self.settings.ping.payload,
+            resolve_names: self.trace_resolve,
+            force_system: self.trace_force_system,
+        };
+        self.results.trace.clear();
+        self.trace_job = Some(trace::start(req));
+        self.push_log(
+            LogLevel::Ok,
+            "TRACE",
+            format!(
+                "开始跟踪 {ip} · 最多 {} 跳 · {} · 数据来源 {}",
+                self.trace_max_hops,
+                format!("每跳 {} 次探测", self.trace_probes),
+                if self.trace_force_system { "系统命令" } else { "自研 ICMP" }
+            ),
+        );
+    }
+
+    pub fn cancel_trace(&mut self) {
+        match &self.trace_job {
+            Some(j) if !j.is_cancelled() => {
+                j.request_cancel();
+                self.info_warn("已请求中断跟踪…");
+            }
+            Some(_) => {}
+            None => self.info_info("当前没有正在执行的跟踪"),
+        }
+    }
+
+    /// 非阻塞拉取跟踪事件；收到收尾事件后回收句柄。
+    fn drain_trace(&mut self) {
+        let (events, finished) = match &self.trace_job {
+            Some(j) => {
+                let evs = j.drain();
+                let fin = evs.iter().any(|e| matches!(e, Event::Finished { .. }));
+                (evs, fin)
+            }
+            None => return,
+        };
+        for ev in events {
+            match ev {
+                Event::Trace(h) => self.results.trace.push(h),
+                Event::Log(l) => self.results.logs.push(l),
+                _ => {}
+            }
+        }
+        if self.results.logs.len() > LOG_CAP {
+            let drop_n = self.results.logs.len() - LOG_CAP;
+            self.results.logs.drain(0..drop_n);
+        }
+        if finished {
+            self.trace_job = None;
+            let reached = self
+                .results
+                .trace
+                .iter()
+                .any(|h| h.state == crate::scan::trace::HopState::Destination);
+            self.info_ok(format!(
+                "跟踪结束 · {} 跳 · {}",
+                self.results.trace.len(),
+                if reached { "已到达目标" } else { "未到达目标" }
+            ));
+        }
+    }
+
+    // ───────────────────────── 远程会话 ─────────────────────────
+
+    /// 终端数据到达（由事件分发调用）。
+    pub fn session_feed(&mut self, data: &[u8]) {
+        self.remote.feed(data);
+    }
+
+    /// 启动远程会话。
+    pub fn start_remote(&mut self) {
+        if self.remote.connected() {
+            self.info_warn("已有会话在进行中，请先断开");
+            return;
+        }
+        let host_text = self.remote.host.trim().to_string();
+        if host_text.is_empty() {
+            self.info_err("请填写目标主机（IP 或主机名）");
+            return;
+        }
+        let ts = target::parse(&host_text, 4);
+        let Some(addr) = ts.hosts.first().copied() else {
+            let why = ts
+                .warnings
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "无法解析该主机".to_string());
+            self.info_err(format!("目标无效：{why}"));
+            return;
+        };
+
+        let kind = self.remote.kind;
+        let port = self.remote.port();
+        let user = self.remote.user.trim().to_string();
+        let pass = self.remote.password.clone();
+
+        self.remote.term.clear();
+        self.remote.notes.clear();
+        self.remote.ready = false;
+        self.remote.scroll = 0;
+        self.remote.editor_input.clear();
+
+        let handle = match kind {
+            SessionKind::Telnet => {
+                // Telnet 默认由本地回显；若服务端协商 WILL ECHO，引擎会通知切换
+                self.remote.server_echo = false;
+                telnet::start(TelnetRequest {
+                    host: addr,
+                    port,
+                    cols: self.remote.cols,
+                    rows: self.remote.rows,
+                    connect_timeout_ms: 6_000,
+                })
+            }
+            SessionKind::Ssh => {
+                // SSH 恒由远端 PTY 回显
+                self.remote.server_echo = true;
+                if pass.is_empty() {
+                    self.info_warn("口令为空：SSH 认证大概率会失败");
+                }
+                ssh_client::start(SshRequest {
+                    host: addr,
+                    port,
+                    user,
+                    password: pass,
+                    cols: self.remote.cols,
+                    rows: self.remote.rows,
+                    term_type: self.remote.term_type.clone(),
+                    connect_timeout_ms: 8_000,
+                })
+            }
+        };
+        self.remote.handle = Some(handle);
+        self.remote.status = format!("正在连接 {addr}:{port}");
+        self.remote_focus = true;
+        self.push_log(
+            LogLevel::Info,
+            "SESSION",
+            format!("启动 {} 会话 · {addr}:{port}", kind.label()),
+        );
+    }
+
+    /// 请求断开远程会话。
+    pub fn stop_remote(&mut self) {
+        if self.remote.handle.is_some() {
+            self.remote.request_close();
+            self.info_warn("已请求断开…");
+        } else {
+            self.info_info("当前没有活动会话");
+        }
+    }
+
+    /// 非阻塞拉取远程会话事件（会话句柄在收尾事件后回收）。
+    fn drain_remote(&mut self) {
+        let (events, finished, kind) = match &self.remote.handle {
+            Some(h) => {
+                let evs = h.drain();
+                let fin = evs.iter().any(|e| matches!(e, Event::Finished { .. }));
+                (evs, fin, h.kind)
+            }
+            None => return,
+        };
+        let mut closed: Option<(String, bool)> = None;
+        for ev in events {
+            match ev {
+                Event::Session(crate::core::session::SessionEvent::Data(d)) => {
+                    self.remote.feed(&d)
+                }
+                Event::Session(crate::core::session::SessionEvent::State(s)) => {
+                    self.remote.push_note(s.clone());
+                    self.remote.status = s;
+                }
+                Event::Session(crate::core::session::SessionEvent::Note(s)) => {
+                    self.remote.push_note(s)
+                }
+                Event::Session(crate::core::session::SessionEvent::Closed { reason, ok }) => {
+                    closed = Some((reason, ok))
+                }
+                // 会话线程只产 Session 事件；其余一概忽略，避免误当扫描结果
+                _ => {}
+            }
+        }
+        if let Some((reason, ok)) = closed {
+            self.remote.on_closed(&reason, ok);
+            self.push_log(
+                if ok { LogLevel::Warn } else { LogLevel::Err },
+                "SESSION",
+                reason,
+            );
+        }
+        if finished {
+            self.remote.handle = None;
+            self.remote.ready = false;
+            self.push_log(LogLevel::Info, "SESSION", format!("{} 会话已结束", kind.label()));
         }
     }
 
@@ -1118,7 +1486,28 @@ impl NetBoxApp {
         widgets::section(ui, "功能模块", None);
         ui.add_space(4.0);
 
+        let mut last_group = "";
         for m in Module::ALL {
+            // 分组标题：前七项是"对一批目标批量发包"，后两项是"单目标或纯本地"。
+            // 操作心智不同，用一条分隔把界限画出来，免得在工具模块里到处找目标输入框。
+            if m.group() != last_group {
+                if !last_group.is_empty() {
+                    ui.add_space(5.0);
+                    widgets::divider(ui);
+                    ui.add_space(3.0);
+                }
+                last_group = m.group();
+                let (gr, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+                draw::txt_mid(
+                    ui.painter(),
+                    gr.left(),
+                    gr.center().y,
+                    last_group,
+                    10.5,
+                    theme::TEXT_FAINT,
+                );
+            }
             let active = self.module == m;
             let badge = self.nav_badge(m);
             if nav_item(ui, m, active, badge.as_deref()) {
@@ -1130,7 +1519,33 @@ impl NetBoxApp {
 
         ui.add_space(6.0);
         widgets::divider(ui);
-        widgets::section(ui, "扫描目标", Some("可混用 / 每行一条"));
+        widgets::section(
+            ui,
+            "扫描目标",
+            Some(if self.module.uses_targets() {
+                "可混用 / 每行一条"
+            } else {
+                "本模块不使用"
+            }),
+        );
+        if !self.module.uses_targets() {
+            let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+            let p = ui.painter();
+            draw::txt_left(
+                p,
+                hr.left(),
+                hr.top(),
+                "该模块使用独立输入：",
+                10.5,
+                theme::AMBER,
+            );
+            let hint = if self.module == Module::Subnet {
+                "在右侧主面板输入「地址/前缀」，纯本地计算"
+            } else {
+                "在右侧填写主机、端口与口令后点「连接」"
+            };
+            draw::txt_left(p, hr.left(), hr.top() + 15.0, hint, 10.0, theme::TEXT_FAINT);
+        }
         ui.add_space(4.0);
 
         let wrap = widgets::text_input(ui, &mut self.target_expr, "192.168.1.0/24 / 2001:db8::/120 / @list.txt", ui.available_width(), 84.0, Some(4));
@@ -1195,21 +1610,49 @@ impl NetBoxApp {
         widgets::kv(ui, w, "版本", APP_VERSION, theme::TEXT_FAINT);
     }
 
-    /// 导航条目右侧的角标（结果条数）。
+    /// 导航条目右侧的角标。
+    ///
+    /// 绝大多数模块显示"结果条数"，但工具类模块语义不同：子网计算器没有条数
+    /// 概念（不显示），远程会话显示**在线状态** —— 一个"在线"比任何数字都更能
+    /// 说明当前该不该点进去。
     fn nav_badge(&self, m: Module) -> Option<String> {
-        let n = match m {
-            Module::Dashboard => self.results.hosts.len(),
-            Module::Ping => self.results.ping.len(),
-            Module::Monitor => self.monitor.len(),
-            Module::Mac => self.results.mac.iter().filter(|m| m.mac.is_some()).count(),
-            Module::Port => self.results.ports.iter().filter(|p| p.state.is_open()).count(),
-            Module::Share => self.results.shares.len(),
-            Module::Service => self.results.services.len(),
+        let s = match m {
+            Module::Dashboard => self.results.hosts.len().to_string(),
+            // Ping 的角标跟随子视图：看跟踪结果时显示跳数更有意义
+            Module::Ping => match self.ping_tab {
+                PingTab::Ping => self.results.ping.len().to_string(),
+                PingTab::Trace => self.results.trace.len().to_string(),
+            },
+            Module::Monitor => self.monitor.len().to_string(),
+            Module::Mac => self
+                .results
+                .mac
+                .iter()
+                .filter(|m| m.mac.is_some())
+                .count()
+                .to_string(),
+            Module::Port => self
+                .results
+                .ports
+                .iter()
+                .filter(|p| p.state.is_open())
+                .count()
+                .to_string(),
+            Module::Share => self.results.shares.len().to_string(),
+            Module::Service => self.results.services.len().to_string(),
+            Module::Subnet => String::new(),
+            Module::Remote => {
+                if self.remote.connected() {
+                    "在线".to_string()
+                } else {
+                    String::new()
+                }
+            }
         };
-        if n == 0 {
+        if s.is_empty() || s == "0" {
             None
         } else {
-            Some(n.to_string())
+            Some(s)
         }
     }
 
@@ -1235,12 +1678,19 @@ impl NetBoxApp {
             .show(ui, |ui| {
                 match self.module {
                     Module::Dashboard => views::dashboard(self, ui),
-                    Module::Ping => views::ping_view(self, ui),
+                    // Ping 模块内含两个子视图：存活探测与路由跟踪，
+                    // 二者共用同一个 ICMP 底座与目标输入，靠页内切换区分。
+                    Module::Ping => match self.ping_tab {
+                        PingTab::Ping => views::ping_view(self, ui),
+                        PingTab::Trace => views::trace_view(self, ui),
+                    },
                     Module::Monitor => views::monitor_view(self, ui),
                     Module::Mac => views::mac_view(self, ui),
                     Module::Port => views::port_view(self, ui),
                     Module::Share => views::share_view(self, ui),
                     Module::Service => views::service_view(self, ui),
+                    Module::Subnet => views::subnet_view(self, ui),
+                    Module::Remote => views::remote_view(self, ui),
                 }
                 ui.add_space(16.0);
             });
@@ -1301,8 +1751,38 @@ impl NetBoxApp {
 impl eframe::App for NetBoxApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.time = ui.input(|i| i.time) as f32;
+
+        // 文档截图模式：每帧推进一次，全部拍完后关闭窗口。
+        //
+        // 用 `take()` 把计划取出再放回：`drive` 需要修改 app 的 module / ping_tab
+        // 等字段，若计划仍留在 `self.shot` 里就会与 `&mut self` 冲突。
+        if let Some(mut plan) = self.shot.take() {
+            if crate::gui::shot::drive(self, ui.ctx(), &mut plan) {
+                let report = if plan.errors().is_empty() {
+                    "screenshot: OK\n".to_string()
+                } else {
+                    format!(
+                        "screenshot: {} 项失败\n{}\n",
+                        plan.errors().len(),
+                        plan.errors().join("\n")
+                    )
+                };
+                let _ = std::fs::write(
+                    std::env::temp_dir().join("netbox-shot-report.txt"),
+                    report,
+                );
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                self.shot = Some(plan);
+            }
+        }
+
         self.drain();
         self.drain_monitor();
+        // 路由跟踪与远程会话各有一条独立的事件通道（各自的引擎线程），
+        // 与扫描流水线互不干扰。
+        self.drain_trace();
+        self.drain_remote();
         self.hotkeys(ui);
 
         // 扫描中高频重绘（雷达/脉冲）；长 Ping 只需跟上秒级采样，用中频即可

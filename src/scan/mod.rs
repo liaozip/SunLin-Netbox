@@ -7,3 +7,6 @@ pub mod ping;
 pub mod port;
 pub mod service;
 pub mod share;
+pub mod telnet;
+pub mod trace;
+pub mod ttl;

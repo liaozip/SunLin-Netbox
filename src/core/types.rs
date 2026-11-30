@@ -44,10 +44,14 @@ pub enum Module {
     Port,
     Share,
     Service,
+    /// 子网计算器 —— **纯本地算术**，不发任何报文，因此也不进入流水线。
+    Subnet,
+    /// 远程会话（Telnet / SSH）—— 由各自的会话线程驱动，同样不走流水线。
+    Remote,
 }
 
 impl Module {
-    pub const ALL: [Module; 7] = [
+    pub const ALL: [Module; 9] = [
         Module::Dashboard,
         Module::Ping,
         Module::Monitor,
@@ -55,7 +59,26 @@ impl Module {
         Module::Port,
         Module::Share,
         Module::Service,
+        Module::Subnet,
+        Module::Remote,
     ];
+
+    /// 分组标题：导航栏据此在「探测」与「工具」之间加一条分隔说明。
+    ///
+    /// 分组不是装饰 —— 前七项都是"对一批目标批量发包"，后两项是"针对单个
+    /// 目标或纯本地计算"，操作心智完全不同，混在一起会让人误以为也要填目标表达式。
+    pub fn group(self) -> &'static str {
+        match self {
+            Module::Subnet | Module::Remote => "工具",
+            _ => "探测",
+        }
+    }
+
+    /// 是否依赖「扫描目标」输入框。工具的输入语义与批量探测完全不同，
+    /// 视图层据此决定是否显示目标表达式区域。
+    pub fn uses_targets(self) -> bool {
+        !matches!(self, Module::Subnet | Module::Remote)
+    }
 
     pub fn title(self) -> &'static str {
         match self {
@@ -66,18 +89,22 @@ impl Module {
             Module::Port => "端口扫描",
             Module::Share => "共享发现",
             Module::Service => "服务发现",
+            Module::Subnet => "子网计算器",
+            Module::Remote => "远程会话",
         }
     }
 
     pub fn subtitle(self) -> &'static str {
         match self {
             Module::Dashboard => "全局态势 / 本机信息 / 延迟曲线",
-            Module::Ping => "ICMP 存活探测 · TCP 兜底回退",
+            Module::Ping => "ICMP 存活探测 · TCP 兜底回退 · 路由跟踪",
             Module::Monitor => "多目标连续采样 · 时延折线 · 丢包与抖动",
             Module::Mac => "ARP 表解析 · OUI 厂商识别",
             Module::Port => "TCP 全连接扫描 · 多端口预设",
             Module::Share => "NetBIOS(137) · SMB2 指纹 · 共享枚举",
             Module::Service => "协议指纹 · 版本识别 · SSDP/mDNS 广播发现",
+            Module::Subnet => "掩码换算 · 网段归属 · 可用地址 · 子网划分",
+            Module::Remote => "Telnet / SSH 交互式终端 · 会话内建自研协议栈",
         }
     }
 
@@ -90,6 +117,8 @@ impl Module {
             Module::Port => "TCP",
             Module::Share => "SMB",
             Module::Service => "SVC",
+            Module::Subnet => "NET",
+            Module::Remote => "TERM",
         }
     }
 }
@@ -392,6 +421,11 @@ pub struct Results {
     pub shares: Vec<ShareInfo>,
     pub services: Vec<ServiceInfo>,
     pub hosts: Vec<HostRecord>,
+    /// 路由跟踪的逐跳结果（Ping 模块的「路由跟踪」子视图）。
+    ///
+    /// 与 `ping` 并列而非并入主机台账：跟踪的是**路径**，不是主机清单，
+    /// 中间路由器多数也不是被扫描的目标，混进台账会让资产统计失真。
+    pub trace: Vec<crate::scan::trace::TraceHop>,
     pub logs: Vec<LogLine>,
 }
 
@@ -403,6 +437,7 @@ impl Results {
         self.shares.clear();
         self.services.clear();
         self.hosts.clear();
+        self.trace.clear();
     }
 
     pub fn clear_logs(&mut self) {

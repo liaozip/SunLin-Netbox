@@ -575,6 +575,23 @@ fn hosts_table(ui: &mut Ui, rows: &[HostRecord], ts: &mut widgets::TableState, l
 // ───────────────────────────── Ping ─────────────────────────────
 
 pub fn ping_view(app: &mut NetBoxApp, ui: &mut Ui) {
+    // 子视图切换：存活探测 / 路由跟踪。
+    //
+    // 放在视图内部而非导航栏：两者共享同一个目标表达式与 ICMP 底座，
+    // 属于"同一件事的两种视角"，做成顶层模块会让人以为要去填第二遍目标。
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        widgets::segmented(
+            ui,
+            &mut app.ping_tab,
+            &[
+                (crate::gui::app::PingTab::Ping, "存活探测"),
+                (crate::gui::app::PingTab::Trace, "路由跟踪"),
+            ],
+        );
+    });
+    ui.add_space(6.0);
+
     // 统计阶段只读访问，作用域收紧，方便稍后对 `table` 做可变借用。
     let (total, alive, timeout, avg, min, max, rtt_n) = {
         let rows = &app.results.ping;
@@ -2246,6 +2263,937 @@ pub fn log_panel(app: &mut NetBoxApp, ui: &mut Ui) {
 }
 
 // ───────────────────────────── 设置抽屉 ─────────────────────────────
+
+// ───────────────────────────── 路由跟踪（Ping 子视图）─────────────────────────────
+
+/// 跳状态 → 颜色。
+fn hop_color(s: crate::scan::trace::HopState) -> Color32 {
+    use crate::scan::trace::HopState;
+    match s {
+        HopState::Destination => theme::GREEN,
+        HopState::Router => theme::CYAN,
+        HopState::Timeout => theme::TEXT_FAINT,
+        HopState::Unreachable => theme::AMBER,
+    }
+}
+
+/// 逐跳时延条形图：以最大时延为基准，横向条形 + 地址标注。
+///
+/// 之所以自绘而不列表格：路由跟踪的信息量集中在"**路径形状**"上 ——
+/// 哪一跳突然变慢、哪一跳开始不通，条形图一眼可见，而表格要点着数。
+fn trace_chart(p: &egui::Painter, rect: Rect, hops: &[crate::scan::trace::TraceHop]) {
+    p.rect_filled(rect, egui::CornerRadius::same(3), theme::alpha(theme::SUNKEN, 225));
+    if hops.is_empty() {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "尚无跟踪数据",
+            theme::prop(11.5),
+            theme::TEXT_FAINT,
+        );
+        return;
+    }
+
+    let n = hops.len();
+    let row_h = (rect.height() / n as f32).clamp(11.0, 26.0);
+    let axis_w = 30.0f32;
+    let label_w = 190.0f32;
+    let bar_x = rect.left() + axis_w + label_w;
+    let bar_w = (rect.right() - bar_x - 62.0).max(20.0);
+
+    let hi = hops
+        .iter()
+        .filter_map(|h| h.rtt_ms)
+        .fold(1.0f64, f64::max)
+        .max(5.0);
+
+    for (i, h) in hops.iter().enumerate() {
+        let y = rect.top() + 3.0 + i as f32 * row_h;
+        if y + row_h > rect.bottom() {
+            break;
+        }
+        let cy = y + row_h / 2.0;
+        let color = hop_color(h.state);
+
+        // 跳号
+        draw::txt_right(p, rect.left() + axis_w - 6.0, cy, format!("{:>2}", h.ttl), 11.0, theme::TEXT_FAINT);
+        // 地址（超长时中段压缩，IPv6 尤其需要）
+        let addr = match &h.addr {
+            Some(a) => a.short(30),
+            None => "*".to_string(),
+        };
+        draw::txt_mid(p, rect.left() + axis_w, cy, addr, 11.0, color);
+        if let Some(name) = &h.hostname {
+            draw::txt_mid(
+                p,
+                rect.left() + axis_w + 96.0,
+                cy,
+                name.chars().take(14).collect::<String>(),
+                9.5,
+                theme::TEXT_FAINT,
+            );
+        }
+
+        // 时延条
+        let track = Rect::from_min_size(pos2(bar_x, cy - 3.0), vec2(bar_w, 6.0));
+        p.rect_filled(track, egui::CornerRadius::same(2), theme::alpha(theme::LINE, 160));
+        match h.rtt_ms {
+            Some(ms) => {
+                let w = bar_w * (ms / hi) as f32;
+                p.rect_filled(
+                    Rect::from_min_size(track.min, vec2(w.max(1.5), 6.0)),
+                    egui::CornerRadius::same(2),
+                    color,
+                );
+                draw::txt_mid(p, bar_x + bar_w + 8.0, cy, format!("{ms:.1} ms"), 10.5, color);
+            }
+            None => {
+                draw::txt_mid(p, bar_x + 4.0, cy, h.state.label(), 10.0, color);
+                if let Some(note) = &h.note {
+                    draw::txt_mid(p, bar_x + 46.0, cy, note, 9.5, theme::TEXT_FAINT);
+                }
+            }
+        }
+    }
+}
+
+pub fn trace_view(app: &mut NetBoxApp, ui: &mut Ui) {
+    use crate::scan::trace as tr;
+    let running = app.trace_job.is_some();
+
+    // ── 参数区 ──
+    let mut start = false;
+    let mut stop = false;
+    widgets::section(ui, "跟踪参数", Some("逐跳 TTL 探测 · 无响应时自动回落系统命令"));
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        let (lr, _) = ui.allocate_exact_size(vec2(34.0, 26.0), Sense::hover());
+        draw::txt_mid(ui.painter(), lr.left(), lr.center().y, "目标", 11.5, theme::TEXT_DIM);
+    });
+    let _ = widgets::text_input(
+        ui,
+        &mut app.trace_expr,
+        "1.1.1.1  或  www.baidu.com  或  fe80::1%9",
+        ui.available_width(),
+        30.0,
+        None,
+    );
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        // 最大跳数
+        let (br, _) = ui.allocate_exact_size(vec2(58.0, 26.0), Sense::hover());
+        draw::txt_mid(ui.painter(), br.left(), br.center().y, "最大跳数", 11.0, theme::TEXT_FAINT);
+        if widgets::neon_button(ui, "-", theme::LINE_HI, true).clicked() {
+            app.trace_max_hops = app.trace_max_hops.saturating_sub(5).max(1);
+        }
+        let (vr, _) = ui.allocate_exact_size(vec2(40.0, 26.0), Sense::hover());
+        draw::txt_mid(ui.painter(), vr.left(), vr.center().y, format!("{}", app.trace_max_hops), 12.5, theme::CYAN);
+        if widgets::neon_button(ui, "+", theme::LINE_HI, true).clicked() {
+            app.trace_max_hops = (app.trace_max_hops + 5).min(tr::MAX_HOPS_CEIL);
+        }
+
+        let (br, _) = ui.allocate_exact_size(vec2(58.0, 26.0), Sense::hover());
+        draw::txt_mid(ui.painter(), br.left(), br.center().y, "每跳超时", 11.0, theme::TEXT_FAINT);
+        if widgets::neon_button(ui, "-", theme::LINE_HI, true).clicked() {
+            app.trace_timeout_ms = app.trace_timeout_ms.saturating_sub(200).max(tr::TIMEOUT_MIN_MS);
+        }
+        let (vr, _) = ui.allocate_exact_size(vec2(62.0, 26.0), Sense::hover());
+        draw::txt_mid(ui.painter(), vr.left(), vr.center().y, format!("{} ms", app.trace_timeout_ms), 12.0, theme::CYAN);
+        if widgets::neon_button(ui, "+", theme::LINE_HI, true).clicked() {
+            app.trace_timeout_ms = (app.trace_timeout_ms + 200).min(tr::TIMEOUT_MAX_MS);
+        }
+
+        let (br, _) = ui.allocate_exact_size(vec2(58.0, 26.0), Sense::hover());
+        draw::txt_mid(ui.painter(), br.left(), br.center().y, "每跳探测", 11.0, theme::TEXT_FAINT);
+        if widgets::neon_button(ui, "-", theme::LINE_HI, true).clicked() {
+            app.trace_probes = app.trace_probes.saturating_sub(1).max(1);
+        }
+        let (vr, _) = ui.allocate_exact_size(vec2(30.0, 26.0), Sense::hover());
+        draw::txt_mid(ui.painter(), vr.left(), vr.center().y, format!("{}", app.trace_probes), 12.5, theme::CYAN);
+        if widgets::neon_button(ui, "+", theme::LINE_HI, true).clicked() {
+            app.trace_probes = (app.trace_probes + 1).min(tr::PROBES_MAX);
+        }
+    });
+    ui.add_space(2.0);
+    widgets::toggle(ui, &mut app.trace_resolve, "反解中间跳主机名（PTR，较慢）");
+    widgets::toggle(ui, &mut app.trace_force_system, "强制使用系统 tracert / traceroute");
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        if running {
+            if widgets::neon_button(ui, "■  中断跟踪", theme::RED, true).clicked() {
+                stop = true;
+            }
+        } else if widgets::neon_button(ui, "▶  开始跟踪", theme::CYAN, true).clicked() {
+            start = true;
+        }
+        let has = !app.results.trace.is_empty();
+        if widgets::neon_button(ui, "清空结果", theme::LINE_HI, has).clicked() {
+            app.results.trace.clear();
+        }
+        if widgets::neon_button(ui, "导出结果", theme::LINE_HI, has).clicked() {
+            app.export(Some(Module::Ping));
+        }
+    });
+    if start {
+        app.start_trace();
+    }
+    if stop {
+        app.cancel_trace();
+    }
+    ui.add_space(10.0);
+
+    // ── 结果 ──
+    let hops = app.results.trace.clone();
+    let reached = hops
+        .iter()
+        .any(|h| h.state == crate::scan::trace::HopState::Destination);
+    let note = format!(
+        "{} 跳 · {}",
+        hops.len(),
+        if reached { "已到达目标" } else { "未到达目标" }
+    );
+    widgets::section(ui, "逐跳路径", Some(note.as_str()));
+    ui.add_space(5.0);
+    if hops.is_empty() {
+        widgets::empty_state(
+            ui,
+            180.0,
+            "尚无跟踪结果",
+            "填写目标后点「开始跟踪」。逐跳探测基于 ICMP TTL；若本机内核不投递差错报文，会自动改用系统命令。",
+        );
+        return;
+    }
+    chart_card(ui, "路径与时延", Some("条形长度 = 相对时延"), 24.0 + hops.len().min(30) as f32 * 22.0, |p, r| {
+        trace_chart(p, r, &hops);
+    });
+}
+
+// ───────────────────────────── 子网计算器 ─────────────────────────────
+
+pub fn subnet_view(app: &mut NetBoxApp, ui: &mut Ui) {
+    // ── 输入 ──
+    widgets::section(ui, "地址与前缀", Some("支持 10.0.0.0/24 · 192.168.1.10/255.255.255.0 · 2001:db8::/64"));
+    ui.add_space(4.0);
+    let resp = widgets::text_input(
+        ui,
+        &mut app.subnet_expr,
+        "192.168.1.10/24",
+        ui.available_width(),
+        32.0,
+        None,
+    );
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for (label, val) in [
+            ("本网段", app.local.suggested_cidr.clone()),
+            ("网关/32", format!("{}/32", app.local.gateway)),
+            ("回环/8", "127.0.0.0/8".to_string()),
+            ("示例 v6", "2001:db8::1/64".to_string()),
+        ] {
+            if val.trim().is_empty() || val.contains("未知") {
+                continue;
+            }
+            if widgets::neon_button(ui, label, theme::LINE_HI, true).clicked() {
+                app.subnet_expr = val;
+            }
+        }
+        if widgets::neon_button(ui, "清空", theme::LINE_HI, true).clicked() {
+            app.subnet_expr.clear();
+        }
+    });
+    if resp.changed() {
+        app.subnet_split.clear();
+    }
+    ui.add_space(8.0);
+
+    // ── 计算 ──
+    let parsed = crate::core::subnet::parse_query(&app.subnet_expr);
+    let info = match &parsed {
+        Ok(q) => Some(crate::core::subnet::compute(q.addr, q.prefix, q.had_prefix)),
+        Err(_) => None,
+    };
+    if let Err(e) = &parsed {
+        if !app.subnet_expr.trim().is_empty() {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+            draw::txt_mid(ui.painter(), rect.left(), rect.center().y, e, 11.5, theme::AMBER);
+            ui.add_space(4.0);
+        }
+    }
+    let Some(i) = info else {
+        widgets::empty_state(
+            ui,
+            150.0,
+            "等待输入地址",
+            "输入「地址/前缀」即可得到掩码、网络号、可用范围、地址总数与用途标签",
+        );
+        return;
+    };
+
+    // ── 概览磁贴 ──
+    let usable_ratio = if i.total == "0" { 0.0 } else { 0.85 };
+    let tiles = vec![
+        Tile {
+            label: "前缀长度",
+            value: format!("/{}", i.prefix),
+            unit: "",
+            hint: if i.had_prefix { "由输入指定" } else { "按有类默认值推导" }.to_string(),
+            ratio: f32::from(i.prefix) / if i.addr.is_ipv4() { 32.0 } else { 128.0 },
+            accent: theme::CYAN,
+        },
+        Tile {
+            label: "地址总数",
+            value: i.total.clone(),
+            unit: "个",
+            hint: format!("可用 {}", i.usable),
+            ratio: usable_ratio,
+            accent: theme::BLUE,
+        },
+        Tile {
+            label: "网络地址",
+            value: i.net.to_string(),
+            unit: "",
+            hint: "首地址（不含在网络内时为上一网段）".to_string(),
+            ratio: 0.5,
+            accent: theme::GREEN,
+        },
+        Tile {
+            label: if i.broadcast.is_some() { "广播地址" } else { "末地址" },
+            value: i
+                .broadcast
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| i.last.to_string()),
+            unit: "",
+            hint: if i.broadcast.is_some() { "IPv4 广播".to_string() } else { "IPv6 无广播".to_string() },
+            ratio: 0.5,
+            accent: theme::AMBER,
+        },
+        Tile {
+            label: "地址类型",
+            value: i.scope.to_string(),
+            unit: "",
+            hint: i.class_name.to_string(),
+            ratio: if i.scope == "公网" { 1.0 } else { 0.4 },
+            accent: if i.scope == "公网" { theme::MAGENTA } else { theme::VIOLET },
+        },
+    ];
+    tile_row(ui, &tiles, 5);
+    ui.add_space(6.0);
+
+    // ── 明细表 ──
+    widgets::section(ui, "网段属性", i.usage);
+    ui.add_space(5.0);
+    let w = ui.available_width();
+    let kv = |ui: &mut Ui, k: &str, v: &str, c: Color32| widgets::kv(ui, w, k, v, c);
+    kv(ui, "输入地址", &i.addr.to_string(), theme::TEXT);
+    kv(ui, "子网掩码", &i.mask_text, theme::CYAN);
+    kv(ui, "反掩码（通配符）", &i.wildcard_text, theme::TEXT_DIM);
+    kv(ui, "首个可用", &i.first.to_string(), theme::GREEN);
+    kv(ui, "末个可用", &i.last.to_string(), theme::GREEN);
+    if let Some(b) = i.broadcast {
+        kv(ui, "广播地址", &b.to_string(), theme::AMBER);
+    }
+    kv(ui, "整数形式（十进制）", &i.int_dec, theme::TEXT_FAINT);
+    kv(ui, "整数形式（十六进制）", &i.int_hex, theme::TEXT_FAINT);
+    kv(ui, "反向解析名（PTR）", &i.ptr, theme::TEXT_FAINT);
+    ui.add_space(4.0);
+
+    // ── 二进制分解 ──
+    widgets::section(ui, "二进制分解", Some("掩码中 1 的个数即前缀长度"));
+    ui.add_space(4.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 18.0 + i.addr_bits.len() as f32 * 16.0), Sense::hover());
+    let p = ui.painter();
+    let groups = i.addr_bits.len();
+    let col_w = (w - 76.0) / groups as f32;
+    for (gi, (ab, mb)) in i.addr_bits.iter().zip(i.mask_bits.iter()).enumerate() {
+        let x = rect.left() + 76.0 + gi as f32 * col_w;
+        draw::txt_mid(p, x, rect.top() + 8.0, ab, 11.0, theme::TEXT);
+        draw::txt_mid(p, x, rect.top() + 24.0, mb, 11.0, theme::CYAN);
+    }
+    draw::txt_mid(p, rect.left(), rect.top() + 8.0, "地址", 11.0, theme::TEXT_FAINT);
+    draw::txt_mid(p, rect.left(), rect.top() + 24.0, "掩码", 11.0, theme::TEXT_FAINT);
+    // 分隔线标注网络位/主机位边界
+    let mut bits_per_group = 8usize;
+    if i.addr.is_ipv6() {
+        bits_per_group = 16;
+    }
+    let net_bits = i.prefix as usize;
+    let boundary_group = net_bits / bits_per_group;
+    if boundary_group < groups {
+        let x = rect.left() + 76.0 + boundary_group as f32 * col_w;
+        draw::hairline(p, pos2(x, rect.top() + 2.0), pos2(x, rect.top() + 34.0), theme::alpha(theme::AMBER, 200));
+    }
+    ui.add_space(6.0);
+
+    // ── 提示 ──
+    if !i.notes.is_empty() {
+        ui.add_space(2.0);
+        for n in &i.notes {
+            let (r, _) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
+            draw::txt_mid(ui.painter(), r.left() + 4.0, r.center().y, format!("· {n}"), 10.5, theme::AMBER);
+        }
+    }
+    ui.add_space(10.0);
+
+    // ── 归属判断 ──
+    widgets::section(ui, "归属判断", Some("另一个地址是否落在本网段内"));
+    ui.add_space(4.0);
+    let mut peer = app
+        .remote
+        .host
+        .clone(); // 不引入新字段：借用主机输入框位置会误导，改用固定提示
+    peer.clear();
+    let resp = widgets::text_input(ui, &mut app.subnet_peer, "填入另一个 IP（如 192.168.1.200）", w, 30.0, None);
+    let _ = resp;
+    if !app.subnet_peer.trim().is_empty() {
+        match app.subnet_peer.trim().parse::<NetAddr>() {
+            Ok(other) => {
+                if other.is_ipv4() != i.addr.is_ipv4() {
+                    kv(ui, "判定结果", "地址族不一致，无法比较", theme::AMBER);
+                } else if crate::core::subnet::contains(i.net, i.prefix, other) {
+                    kv(ui, "判定结果", "在同一网段内", theme::GREEN);
+                } else {
+                    kv(ui, "判定结果", "不在同一网段", theme::RED);
+                }
+            }
+            Err(_) => kv(ui, "判定结果", "无法解析该地址", theme::AMBER),
+        }
+    }
+    ui.add_space(10.0);
+
+    // ── 子网划分 ──
+    widgets::section(ui, "子网划分", Some("按更长的前缀切分"));
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        let _ = widgets::text_input(ui, &mut app.subnet_split, "目标前缀（如 26）", 160.0, 30.0, None);
+        if widgets::neon_button(ui, "切分", theme::CYAN, true).clicked() {
+            app.subnet_split_result = app.subnet_split.trim().to_string();
+        }
+        if widgets::neon_button(ui, "清除", theme::LINE_HI, true).clicked() {
+            app.subnet_split_result.clear();
+        }
+    });
+    let want = app.subnet_split_result.trim().parse::<u8>();
+    match want {
+        Ok(new_prefix) => {
+            if new_prefix > i.prefix {
+                let (count, rows) = crate::core::subnet::partition(i.net, i.prefix, new_prefix, 64);
+                ui.add_space(4.0);
+                kv(ui, "子网数量", &count, theme::CYAN);
+                ui.add_space(4.0);
+                let t = Table::new(vec![
+                    ("序号", 46.0, true),
+                    ("网络地址", 140.0, false),
+                    ("首个可用", 140.0, false),
+                    ("末个可用", 140.0, false),
+                    ("广播地址", 130.0, false),
+                    ("可用数", 76.0, true),
+                ]);
+                let tw = ui.available_width();
+                t.header(ui, tw, "subnet_split", &mut widgets::TableState::default());
+                for (k, r) in rows.iter().enumerate() {
+                    t.row(ui, tw, k, 21.0, |p, c, _| {
+                        Table::cell_text(p, &c[0], &r.index.to_string(), 11.0, theme::TEXT_FAINT, true, true);
+                        Table::cell_text(p, &c[1], &r.net.to_string(), 11.5, theme::TEXT, false, true);
+                        Table::cell_text(p, &c[2], &r.first.to_string(), 11.5, theme::GREEN, false, true);
+                        Table::cell_text(p, &c[3], &r.last.to_string(), 11.5, theme::GREEN, false, true);
+                        // IPv6 没有广播地址：如实显示破折号，而不是留空让人以为是数据缺失
+                        let bc = r
+                            .broadcast
+                            .map(|b| b.to_string())
+                            .unwrap_or_else(|| "—".to_string());
+                        Table::cell_text(p, &c[4], &bc, 11.5, theme::AMBER, false, true);
+                        Table::cell_text(p, &c[5], &r.usable, 11.5, theme::TEXT_DIM, true, true);
+                    });
+                }
+                if rows.len() < count.parse::<usize>().unwrap_or(rows.len()) {
+                    ui.add_space(3.0);
+                    let (rr, _) = ui.allocate_exact_size(vec2(tw, 16.0), Sense::hover());
+                    draw::txt_left(
+                        ui.painter(),
+                        rr.left(),
+                        rr.top(),
+                        format!("… 共 {count} 个子网，此处仅显示前 {} 个", rows.len()),
+                        10.0,
+                        theme::TEXT_FAINT,
+                    );
+                }
+            } else {
+                ui.add_space(4.0);
+                kv(ui, "提示", "目标前缀必须大于当前前缀", theme::AMBER);
+            }
+        }
+        Err(_) => {
+            if !app.subnet_split.trim().is_empty() {
+                ui.add_space(4.0);
+                kv(ui, "提示", "目标前缀应为数字", theme::AMBER);
+            }
+        }
+    }
+}
+
+// ───────────────────────────── 远程会话 ─────────────────────────────
+
+/// ANSI 256 色 → 屏幕颜色。
+///
+/// 0–15 为传统终端色（这里取一组在深色底上对比度合适的取值，而非标准
+/// VGA 的刺眼原色）；16–231 为 6×6×6 色立方；232–255 为灰阶。
+fn ansi_color(i: u8) -> Color32 {
+    const BASE: [(u8, u8, u8); 16] = [
+        (0x2b, 0x30, 0x38), // 0 黑（抬亮，避免与背景融为一体）
+        (0xe5, 0x6b, 0x6b), // 1 红
+        (0x7c, 0xd4, 0x8a), // 2 绿
+        (0xe0, 0xb9, 0x5c), // 3 黄
+        (0x6c, 0x9e, 0xe8), // 4 蓝
+        (0xc0, 0x7c, 0xdc), // 5 紫
+        (0x5c, 0xc8, 0xd0), // 6 青
+        (0xd6, 0xe4, 0xf2), // 7 白
+        (0x5a, 0x62, 0x70), // 8 亮黑
+        (0xff, 0x8b, 0x8b), // 9 亮红
+        (0x9c, 0xe8, 0xa8), // 10 亮绿
+        (0xfb, 0xbf, 0x24), // 11 亮黄
+        (0x8a, 0xb8, 0xff), // 12 亮蓝
+        (0xd8, 0xa0, 0xf0), // 13 亮紫
+        (0x7c, 0xe0, 0xe8), // 14 亮青
+        (0xff, 0xff, 0xff), // 15 亮白
+    ];
+    match i {
+        0..=15 => {
+            let (r, g, b) = BASE[i as usize];
+            Color32::from_rgb(r, g, b)
+        }
+        16..=231 => {
+            let n = i - 16;
+            let r = n / 36;
+            let g = (n % 36) / 6;
+            let b = n % 6;
+            let f = |v: u8| if v == 0 { 0u8 } else { 55 + v * 40 };
+            Color32::from_rgb(f(r), f(g), f(b))
+        }
+        _ => {
+            let v = 8 + (i - 232) * 10;
+            Color32::from_rgb(v, v, v)
+        }
+    }
+}
+
+fn term_fg(c: crate::core::term::TermColor) -> Color32 {
+    use crate::core::term::TermColor;
+    match c {
+        TermColor::Default => theme::TEXT,
+        TermColor::Indexed(i) => ansi_color(i),
+        TermColor::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+    }
+}
+
+fn term_bg(c: crate::core::term::TermColor) -> Color32 {
+    use crate::core::term::TermColor;
+    match c {
+        TermColor::Default => theme::SUNKEN,
+        TermColor::Indexed(i) => ansi_color(i),
+        TermColor::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+    }
+}
+
+/// 把 egui 按键映射成终端字节序列。
+///
+/// 方向键等采用 xterm 的 CSI 形式；若远端开启了"应用光标键"模式
+/// （`?1h`，Telnet 协商或 shell 自己设置），则改用 SS3 形式 ——
+/// 这正是 `vim` / `less` 在两种终端下方向键行为不同的原因。
+fn key_to_bytes(key: egui::Key, app_cursor: bool) -> Option<&'static str> {
+    use egui::Key;
+    let arrow = |csi: &'static str, ss3: &'static str| if app_cursor { ss3 } else { csi };
+    Some(match key {
+        Key::ArrowUp => arrow("\x1b[A", "\x1bOA"),
+        Key::ArrowDown => arrow("\x1b[B", "\x1bOB"),
+        Key::ArrowRight => arrow("\x1b[C", "\x1bOC"),
+        Key::ArrowLeft => arrow("\x1b[D", "\x1bOD"),
+        Key::Home => arrow("\x1b[H", "\x1bOH"),
+        Key::End => arrow("\x1b[F", "\x1bOF"),
+        Key::Enter => "\r",
+        Key::Tab => "\t",
+        Key::Backspace => "\x7f",
+        Key::Delete => "\x1b[3~",
+        Key::Insert => "\x1b[2~",
+        Key::PageUp => "\x1b[5~",
+        Key::PageDown => "\x1b[6~",
+        Key::Escape => "\x1b",
+        _ => return None,
+    })
+}
+
+/// Ctrl + 字母 → 控制字节（Ctrl-A = 0x01 … Ctrl-Z = 0x1a）。
+fn ctrl_byte(key: egui::Key) -> Option<u8> {
+    use egui::Key;
+    let v = match key {
+        Key::A => 1,
+        Key::B => 2,
+        Key::C => 3,
+        Key::D => 4,
+        Key::E => 5,
+        Key::F => 6,
+        Key::G => 7,
+        Key::H => 8,
+        Key::I => 9,
+        Key::J => 10,
+        Key::K => 11,
+        Key::L => 12,
+        Key::M => 13,
+        Key::N => 14,
+        Key::O => 15,
+        Key::P => 16,
+        Key::Q => 17,
+        Key::R => 18,
+        Key::S => 19,
+        Key::T => 20,
+        Key::U => 21,
+        Key::V => 22,
+        Key::W => 23,
+        Key::X => 24,
+        Key::Y => 25,
+        Key::Z => 26,
+        _ => return None,
+    };
+    Some(v)
+}
+
+/// 绘制终端网格。
+///
+/// 性能要点：**按行合并同色相邻格**再绘制，而不是逐格调用 `Painter::text`。
+/// 一个 100×30 的屏有 3000 格，逐格绘制在滚动输出下会明显掉帧；
+/// 合并后典型情况下每行只有 1–3 段。
+fn paint_terminal(
+    p: &egui::Painter,
+    rect: Rect,
+    term: &crate::core::term::Term,
+    scroll: usize,
+    font_size: f32,
+    ch_w: f32,
+    ch_h: f32,
+) {
+    p.rect_filled(rect, egui::CornerRadius::same(3), theme::SUNKEN);
+    let font = theme::mono(font_size);
+    let max_rows = ((rect.height() / ch_h).floor() as usize).max(1);
+
+    for (ri, line) in term.window(scroll).enumerate().take(max_rows) {
+        let y = rect.top() + ri as f32 * ch_h;
+        // ① 背景段
+        let mut ci = 0usize;
+        while ci < line.len() {
+            let bg = line[ci].style.bg;
+            let start = ci;
+            while ci < line.len() && line[ci].style.bg == bg {
+                ci += 1;
+            }
+            if bg != crate::core::term::TermColor::Default {
+                let x0 = rect.left() + start as f32 * ch_w;
+                let x1 = rect.left() + ci as f32 * ch_w;
+                let fill = if line[start].style.inverse {
+                    term_fg(line[start].style.underline.then(|| bg).unwrap_or(bg))
+                } else {
+                    term_bg(bg)
+                };
+                p.rect_filled(
+                    Rect::from_min_max(pos2(x0, y), pos2(x1.min(rect.right()), y + ch_h)),
+                    egui::CornerRadius::ZERO,
+                    theme::alpha(fill, 235),
+                );
+            }
+        }
+        // ② 文本段（按前景色 + 粗体分组）
+        let mut ci = 0usize;
+        while ci < line.len() {
+            let st = line[ci].style;
+            let start = ci;
+            let mut text = String::new();
+            while ci < line.len() && line[ci].style == st {
+                if !line[ci].cont && line[ci].ch != ' ' {
+                    text.push(line[ci].ch);
+                } else if line[ci].cont {
+                    // 宽字符的第二格：跳过（字形本身已占两格宽）
+                } else {
+                    text.push(' ');
+                }
+                ci += 1;
+            }
+            if text.trim().is_empty() {
+                continue;
+            }
+            let fg = term_fg(st.fg);
+            let fg = if st.inverse { term_bg(st.bg) } else { fg };
+            let color = if st.dim { theme::alpha(fg, 160) } else { fg };
+            let mut f = font.clone();
+            if st.bold {
+                f.size += 0.5;
+            }
+            let x0 = rect.left() + start as f32 * ch_w;
+            p.text(pos2(x0, y), Align2::LEFT_TOP, &text, f, color);
+            if st.underline || st.strike {
+                let w = text.chars().count() as f32 * ch_w;
+                let ly = if st.strike { y + ch_h * 0.55 } else { y + ch_h - 1.5 };
+                draw::hairline(p, pos2(x0, ly), pos2(x0 + w, ly), color);
+            }
+        }
+    }
+    p.rect_stroke(
+        rect,
+        egui::CornerRadius::same(3),
+        egui::Stroke::new(1.0, theme::alpha(theme::LINE_HI, 180)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+pub fn remote_view(app: &mut NetBoxApp, ui: &mut Ui) {
+    use crate::core::session::SessionKind;
+    use crate::core::term::{char_width, COLS_MAX, COLS_MIN, ROWS_MAX, ROWS_MIN};
+
+    let mut connect = false;
+    let mut disconnect = false;
+    let mut clear = false;
+
+    // ── 连接参数 ──
+    widgets::section(ui, "会话参数", Some("Telnet 为明文协议；SSH 使用内建自研协议栈"));
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        let changed = widgets::segmented(
+            ui,
+            &mut app.remote.kind,
+            &[(SessionKind::Ssh, "SSH"), (SessionKind::Telnet, "Telnet")],
+        );
+        if changed {
+            let k = app.remote.kind;
+            app.remote.set_kind(k);
+            app.remote.push_note(format!("已切换协议：{}", k.label()));
+        }
+    });
+    ui.add_space(4.0);
+    let w = ui.available_width();
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+        let host_w = (w - 130.0).max(200.0);
+        let _ = widgets::text_input(ui, &mut app.remote.host, "10.0.0.1 或 交换机主机名", host_w, 30.0, None);
+        let _ = widgets::text_input(ui, &mut app.remote.port_text, "22", 110.0, 30.0, None);
+    });
+    ui.add_space(4.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+        let uw = ((w - 6.0) * 0.4).max(120.0);
+        let _ = widgets::text_input(ui, &mut app.remote.user, "用户名", uw, 30.0, None);
+        let _ = widgets::text_input(ui, &mut app.remote.password, "口令（不落盘）", w - uw - 6.0, 30.0, None);
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        let connected = app.remote.connected();
+        if connected {
+            if widgets::neon_button(ui, "■  断开", theme::RED, true).clicked() {
+                disconnect = true;
+            }
+        } else if widgets::neon_button(ui, "▶  连接", theme::CYAN, true).clicked() {
+            connect = true;
+        }
+        if widgets::neon_button(ui, "清屏", theme::LINE_HI, true).clicked() {
+            clear = true;
+        }
+        if widgets::neon_button(ui, "导出会话", theme::GREEN, !app.remote.text().trim().is_empty()).clicked() {
+            app.export(Some(Module::Remote));
+        }
+        let (sr, _) = ui.allocate_exact_size(vec2((w - 360.0).max(120.0), 26.0), Sense::hover());
+        let color = if connected {
+            theme::GREEN
+        } else if app.remote.status.contains("失败") {
+            theme::RED
+        } else {
+            theme::TEXT_FAINT
+        };
+        draw::txt_right(
+            ui.painter(),
+            sr.right(),
+            sr.center().y,
+            app.remote.status.clone(),
+            11.0,
+            color,
+        );
+    });
+    ui.add_space(6.0);
+
+    if connect {
+        app.start_remote();
+    }
+    if disconnect {
+        app.stop_remote();
+    }
+    if clear {
+        app.remote.clear_screen();
+    }
+
+    // ── 终端 ──
+    let font_size = 12.0f32;
+    let ch_h = font_size * 1.32;
+    let probe_font = theme::mono(font_size);
+    let ch_w = (ui
+        .painter()
+        .layout_no_wrap("M".to_string(), probe_font, Color32::WHITE)
+        .size()
+        .x)
+        .max(4.0);
+
+    // 预留底部输入行与诊断区的高度
+    let reserved = 118.0f32;
+    let term_h = (ui.available_height() - reserved).max(120.0);
+    let cols = (((w - 8.0) / ch_w).floor() as usize).clamp(COLS_MIN, COLS_MAX);
+    let rows = ((term_h / ch_h).floor() as usize).clamp(ROWS_MIN, ROWS_MAX);
+
+    if app.remote.resize(cols, rows) {
+        app.remote.notify_resize();
+    }
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, rows as f32 * ch_h), Sense::click());
+    if resp.clicked() {
+        app.remote_focus = true;
+    }
+    let scroll = app.remote.scroll;
+    paint_terminal(ui.painter(), rect, &app.remote.term, scroll, font_size, ch_w, ch_h);
+
+    // 光标
+    if let Some((cr, cc)) = app.remote.term.cursor_in_window(scroll) {
+        if app.remote.term.cursor_visible && app.remote_focus {
+            let x = rect.left() + cc as f32 * ch_w;
+            let y = rect.top() + cr as f32 * ch_h;
+            ui.painter().rect_filled(
+                Rect::from_min_size(pos2(x, y), vec2(ch_w.max(6.0), ch_h)),
+                egui::CornerRadius::ZERO,
+                theme::alpha(theme::CYAN, 90),
+            );
+        }
+    }
+    // 滚动指示
+    let maxs = app.remote.term.max_scroll();
+    if maxs > 0 {
+        let ratio = 1.0 - (scroll as f32 / maxs as f32).clamp(0.0, 1.0);
+        let bar = Rect::from_min_max(
+            pos2(rect.right() - 3.0, rect.top() + 2.0),
+            pos2(rect.right() - 1.0, rect.bottom() - 2.0),
+        );
+        draw::bar(ui.painter(), bar, ratio, theme::alpha(theme::CYAN, 160));
+    }
+
+    // ── 键盘输入 ──
+    if app.remote_focus && app.remote.ready {
+        let (texts, keys, ctrls) = ui.input(|i| {
+            let mut texts: Vec<String> = Vec::new();
+            let mut keys: Vec<egui::Key> = Vec::new();
+            let mut ctrls: Vec<egui::Key> = Vec::new();
+            for ev in &i.events {
+                match ev {
+                    egui::Event::Text(t) => texts.push(t.clone()),
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => {
+                        if modifiers.ctrl {
+                            ctrls.push(*key);
+                        } else if modifiers.command && *key != egui::Key::A {
+                            // Ctrl 组合键在部分平台上以 command 上报
+                            ctrls.push(*key);
+                        } else {
+                            keys.push(*key);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (texts, keys, ctrls)
+        });
+
+        let app_cursor = app.remote.term.app_cursor_keys;
+        for k in keys {
+            // 翻页键留给本地滚动
+            match k {
+                egui::Key::PageUp => {
+                    app.remote.scroll_by(10);
+                    continue;
+                }
+                egui::Key::PageDown => {
+                    app.remote.scroll_by(-10);
+                    continue;
+                }
+                _ => {}
+            }
+            if let Some(bytes) = key_to_bytes(k, app_cursor) {
+                if k == egui::Key::Enter {
+                    app.remote.scroll = 0;
+                }
+                app.remote.send(bytes.as_bytes().to_vec());
+            }
+        }
+        for k in ctrls {
+            if let Some(b) = ctrl_byte(k) {
+                app.remote.send(vec![b]);
+            }
+        }
+        for t in texts {
+            if t.is_empty() || t.chars().all(|c| c.is_control()) {
+                continue;
+            }
+            app.remote.scroll = 0;
+            app.remote.send(t.into_bytes());
+        }
+        // 说明：**不**在此调用 `request_focus`。终端区靠 `remote_focus` 标志自管焦点，
+        // 若强行把 egui 的焦点抢过来，底部「整行输入」框将永远拿不到光标。
+    }
+
+    ui.add_space(4.0);
+
+    // ── 输入行与快捷键 ──
+    let mut send_line = false;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+        let line_w = (ui.available_width() - 250.0).max(160.0);
+        let resp = widgets::text_input(ui, &mut app.remote.editor_input, "在此输入整行命令，回车发送", line_w, 30.0, None);
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            send_line = true;
+        }
+        if widgets::neon_button(ui, "发送", theme::CYAN, app.remote.ready).clicked() {
+            send_line = true;
+        }
+        for (label, byte, color) in [
+            ("Ctrl-C", 3u8, theme::RED),
+            ("Ctrl-D", 4, theme::AMBER),
+            ("Ctrl-Z", 26, theme::AMBER),
+            ("Tab", 9, theme::LINE_HI),
+        ] {
+            if widgets::neon_button(ui, label, color, app.remote.ready).clicked() {
+                app.remote.send(vec![byte]);
+            }
+        }
+    });
+    if send_line {
+        app.remote.submit_input();
+    }
+    ui.add_space(4.0);
+
+    // ── 诊断 ──
+    let notes = app.remote.notes.len();
+    if notes > 0 {
+        let (r, _) = ui.allocate_exact_size(vec2(w, 46.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(r, egui::CornerRadius::same(3), theme::alpha(theme::CARD, 200));
+        let show = 3usize.min(notes);
+        for (i, n) in app.remote.notes.iter().rev().take(show).enumerate() {
+            let one = draw::fit_text(p, n, theme::prop(10.0), w - 16.0);
+            draw::txt_left(p, r.left() + 8.0, r.top() + 4.0 + i as f32 * 14.0, one, 10.0, theme::TEXT_FAINT);
+        }
+    }
+    let _ = char_width;
+}
 
 pub fn settings_panel(app: &mut NetBoxApp, ui: &mut Ui) {
     egui::ScrollArea::vertical()

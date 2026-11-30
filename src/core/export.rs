@@ -142,6 +142,148 @@ impl Default for ExportOptions {
 
 // ───────────────────────────── 报告渲染 ─────────────────────────────
 
+/// 远程会话报告 —— 把**终端输出**与诊断线索一并留档。
+///
+/// 为什么连终端内容一起导出：会话的价值往往就在远端回显里（配置片段、
+/// 报错信息、登录横幅），只留一句"连接成功"没有任何留存意义。
+pub fn render_session(opts: &ExportOptions, r: &crate::core::remote::RemoteState) -> String {
+    let now = timefmt::local_now();
+    let mut o = String::with_capacity(16 * 1024);
+
+    let _ = writeln!(o, "{LINE}");
+    let _ = writeln!(o, "  {} · {}    v{}", APP_NAME, APP_TAGLINE, APP_VERSION);
+    let _ = writeln!(o, "{LINE}");
+    let _ = writeln!(o, "  报告范围 : 远程会话");
+    let _ = writeln!(o, "  生成时间 : {} {}", now.datetime(), now.weekday_cn());
+    let _ = writeln!(o, "  运行主机 : {} ({})", opts.hostname, opts.os);
+    let _ = writeln!(o, "  本机地址 : {}", opts.local_ip);
+    let _ = writeln!(o, "{THIN}");
+    let _ = writeln!(o, "  协议      : {}", r.kind.label());
+    let _ = writeln!(o, "  目标      : {}", r.target());
+    let _ = writeln!(o, "  登录用户  : {}", r.user);
+    let _ = writeln!(o, "  终端类型  : {}", r.term_type);
+    let _ = writeln!(o, "  网格尺寸  : {} 列 × {} 行", r.cols, r.rows);
+    let _ = writeln!(o, "  会话状态  : {}", r.status);
+    let _ = writeln!(o, "{LINE}");
+
+    section(&mut o, "一", "会话诊断");
+    if r.notes.is_empty() {
+        let _ = writeln!(o, "  （无诊断记录）");
+    } else {
+        for n in &r.notes {
+            let _ = writeln!(o, "  {n}");
+        }
+    }
+
+    section(&mut o, "二", "终端输出");
+    let text = r.text();
+    if text.trim().is_empty() {
+        let _ = writeln!(o, "  （无终端输出）");
+    } else {
+        for line in text.lines() {
+            let _ = writeln!(o, "  {line}");
+        }
+    }
+
+    let _ = writeln!(o, "{LINE}");
+    let _ = writeln!(o, "  {}", crate::core::types::copyright_line());
+    o
+}
+
+/// 子网计算报告 —— 纯本地推导结果，便于留档与核对。
+pub fn render_subnet(opts: &ExportOptions, expr: &str, split_prefix: &str) -> String {
+    use crate::core::subnet;
+
+    let now = timefmt::local_now();
+    let mut o = String::with_capacity(8 * 1024);
+
+    let _ = writeln!(o, "{LINE}");
+    let _ = writeln!(o, "  {} · {}    v{}", APP_NAME, APP_TAGLINE, APP_VERSION);
+    let _ = writeln!(o, "{LINE}");
+    let _ = writeln!(o, "  报告范围 : 子网计算器");
+    let _ = writeln!(o, "  生成时间 : {} {}", now.datetime(), now.weekday_cn());
+    let _ = writeln!(o, "  运行主机 : {} ({})", opts.hostname, opts.os);
+    let _ = writeln!(o, "{THIN}");
+    let _ = writeln!(o, "  输入      : {}", expr.trim());
+    let _ = writeln!(o, "{LINE}");
+
+    let info = match subnet::parse_query(expr) {
+        Ok(q) => subnet::compute(q.addr, q.prefix, q.had_prefix),
+        Err(e) => {
+            section(&mut o, "一", "解析失败");
+            let _ = writeln!(o, "  {e}");
+            let _ = writeln!(o, "{LINE}");
+            let _ = writeln!(o, "  {}", crate::core::types::copyright_line());
+            return o;
+        }
+    };
+
+    section(&mut o, "一", "网段属性");
+    let rows: [(&str, String); 11] = [
+        ("地址", info.addr.to_string()),
+        ("前缀长度", format!("/{}", info.prefix)),
+        ("子网掩码", info.mask_text.clone()),
+        ("反掩码", info.wildcard_text.clone()),
+        ("网络地址", info.net.to_string()),
+        (
+            "广播地址",
+            info.broadcast
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "—（IPv6 无广播）".to_string()),
+        ),
+        ("首个可用", info.first.to_string()),
+        ("末个可用", info.last.to_string()),
+        ("地址总数", info.total.clone()),
+        ("可用主机数", info.usable.clone()),
+        ("地址类型", format!("{} · {}", info.scope, info.class_name)),
+    ];
+    for (k, v) in rows {
+        let _ = writeln!(o, "  {} : {}", pad(k, 12), v);
+    }
+    if let Some(u) = info.usage {
+        let _ = writeln!(o, "  {} : {}", pad("用途", 12), u);
+    }
+    let _ = writeln!(o, "  {} : {}", pad("PTR 名称", 12), info.ptr);
+    let _ = writeln!(o, "  {} : {}", pad("整数(16 进制)", 12), info.int_hex);
+
+    if !info.notes.is_empty() {
+        section(&mut o, "二", "提示");
+        for n in &info.notes {
+            let _ = writeln!(o, "  · {n}");
+        }
+    }
+
+    if let Ok(new_prefix) = split_prefix.trim().parse::<u8>() {
+        if new_prefix > info.prefix {
+            let (count, list) = subnet::partition(info.net, info.prefix, new_prefix, 256);
+            section(&mut o, "三", &format!("子网划分（/{new_prefix}，共 {count} 个）"));
+            let _ = writeln!(
+                o,
+                "  {:<5} {:<24} {:<24} {:<24} {:<10}",
+                "序号", "网络地址", "首个可用", "末个可用", "可用数"
+            );
+            for r in &list {
+                let _ = writeln!(
+                    o,
+                    "  {:<5} {:<24} {:<24} {:<24} {:<10}",
+                    r.index,
+                    r.net.to_string(),
+                    r.first.to_string(),
+                    r.last.to_string(),
+                    r.usable
+                );
+            }
+            if list.len() < count.parse::<usize>().unwrap_or(list.len()) {
+                let _ = writeln!(o, "  …（报告仅列出前 {} 个）", list.len());
+            }
+        }
+    }
+
+    let _ = writeln!(o, "{LINE}");
+    let _ = writeln!(o, "  {}", crate::core::types::copyright_line());
+    o
+}
+
 /// `scope = None` 生成全量报告；`Some(module)` 生成单模块报告。
 pub fn render(scope: Option<Module>, opts: &ExportOptions, r: &Results) -> String {
     let now = timefmt::local_now();
@@ -675,6 +817,70 @@ mod tests {
     use crate::core::addr::NetAddr;
     use crate::core::monitor::MonitorState;
     use std::net::Ipv4Addr;
+
+    /// 报告页眉需要的最小选项集。
+    fn opts_for_test() -> ExportOptions {
+        ExportOptions {
+            hostname: "test-host".to_string(),
+            local_ip: "192.168.1.10".to_string(),
+            gateway: "192.168.1.1".to_string(),
+            os: "TestOS x86_64".to_string(),
+            privilege: "root".to_string(),
+            target_expr: String::new(),
+            target_count: 0,
+            target_truncated: false,
+            port_desc: String::new(),
+            concurrency: 8,
+            elapsed_ms: 0,
+            include_logs: false,
+        }
+    }
+
+    /// 远程会话报告必须同时带出**终端内容**与**诊断线索** ——
+    /// 只留一句"连接成功"的导出没有留存价值。
+    #[test]
+    fn session_report_carries_terminal_and_notes() {
+        let mut r = crate::core::remote::RemoteState::new();
+        r.kind = crate::core::session::SessionKind::Ssh;
+        r.host = "10.0.0.1".to_string();
+        r.user = "root".to_string();
+        r.push_note("认证成功（方式 password）");
+        r.term.feed("hello\r\nworld".as_bytes());
+
+        let text = render_session(&opts_for_test(), &r);
+        assert!(text.contains("远程会话"), "缺少报告范围");
+        assert!(text.contains("10.0.0.1:22"), "缺少目标标识");
+        assert!(text.contains("认证成功"), "缺少诊断线索");
+        assert!(text.contains("hello") && text.contains("world"), "缺少终端输出");
+        assert!(text.contains(COMPANY), "缺少版权页脚");
+    }
+
+    #[test]
+    fn subnet_report_contains_key_fields_and_split() {
+        let text = render_subnet(&opts_for_test(), "192.168.1.10/24", "26");
+        assert!(text.contains("子网计算器"));
+        assert!(text.contains("255.255.255.0"), "缺少掩码");
+        assert!(text.contains("192.168.1.0"), "缺少网络号");
+        assert!(text.contains("254"), "缺少可用地址数");
+        // 划分到 /26 的第四个网段应当出现
+        assert!(text.contains("192.168.1.192"), "缺少划分子网表");
+        assert!(text.contains(COMPANY));
+    }
+
+    #[test]
+    fn subnet_report_reports_parse_failure_without_panicking() {
+        let text = render_subnet(&opts_for_test(), "not-an-ip", "");
+        assert!(text.contains("解析失败"), "非法输入应给出明确原因");
+        assert!(text.contains(COMPANY), "失败路径同样要有页脚");
+    }
+
+    #[test]
+    fn session_report_handles_empty_session() {
+        let r = crate::core::remote::RemoteState::new();
+        let text = render_session(&opts_for_test(), &r);
+        assert!(text.contains("（无诊断记录）"));
+        assert!(text.contains("（无终端输出）"));
+    }
 
     /// 测试用：IPv4 字面量 → 目标地址值。
     ///
