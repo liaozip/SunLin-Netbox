@@ -21,8 +21,10 @@
 .NOTES
     前置条件：
       - GitHub：本机 git 凭据可用（已验证）。
-      - Gitee ：需把本机公钥加入 Gitee 账号（设置 → SSH 公钥），
-                或让 git 在 HTTPS 模式下记住凭据。当前 remote 用 SSH 形式。
+      - Gitee ：走 HTTPS + 私人令牌，令牌已用 `git credential approve` 存入
+                Windows 凭据管理器，`git push` 会自动取用，**不需要 SSH 公钥**。
+                若换机器，需重新执行一次（令牌可从 ~/.workbuddy/mcp.json 读取，
+                但**不要**把它写进 URL 或命令行 —— 那会留在 shell 历史与进程列表里）。
 #>
 param(
     [string]$Message = ""
