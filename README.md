@@ -1,7 +1,7 @@
 # 燊霖数智网络工具箱（NetBox）
 
-> **单执行文件 · 零运行时依赖 · 纯自绘科技感 GUI · IPv4 / IPv6 双栈**
-> 佛山市燊霖数智科技有限公司 · MIT License
+> **单执行文件 · 零运行时依赖 · 自绘GUI · IPv4 / IPv6 双栈**
+> MIT License
 > Rust 1.85+ / egui + eframe 0.36.2（glow / OpenGL 后端）
 
 **九项网络运维能力装进一个绿色可执行文件**：存活探测、路由跟踪、时延监测、
@@ -220,24 +220,6 @@ Linux 原生构建（CI）不需要 zig，也不需要本脚本，直接：
 cargo build --release
 ```
 
-#### ⚠ 为什么 Linux **必须**动态链接 glibc，不能用 musl 静态
-
-早期版本用 `x86_64-unknown-linux-musl` + `crt-static` 产出「全静态单文件」，看着很美，**实际在任何 Linux 上都起不了 GUI**：
-
-> **musl 在静态链接时不提供动态加载器，`dlopen()` 是一个恒失败的桩。**
-> （musl 作者 Rich Felker：*"This is expected to fail with 'dynamic loading not supported'. There is no dynamic loader for static linked programs."*）
-
-而本项目的依赖栈里 **X11 / Wayland / OpenGL 全部靠运行时 `dlopen` 加载**（`x11-dl`、`wayland-sys`、`glutin` 都是 dlopen 派），于是 `winit` 在创建事件循环时直接报
-`The wayland library could not be loaded`。**这是架构性死路，改任何参数都绕不过去。**
-
-现在的做法是 `*-unknown-linux-gnu`：启动期校验 `DT_NEEDED` / `DT_VERNEED` 的 `verify_elf_static.py` 已随之废弃。
-
-#### ⚠ 为什么必须**在低 glibc 版本上链接**
-
-glibc 向后兼容、**不向前兼容**：在 glibc 2.39（Ubuntu 24.04）上构建，产物就会要求 2.39，拿到麒麟 V10（2.28）直接报 `version 'GLIBC_2.34' not found`。因此交叉编译时借 **zig 自带的各版本 glibc stub** 作为链接器，把下限压到目标系统之下。
-
-`zig 0.14.1` 可用的最低版本即本项目的选择，其中两个是**硬约束**（glibc 在该版本之前根本没有对应架构的移植，无法再往下压）：
-
 | 目标 | zig 目标三元组 | glibc 下限 | 说明 |
 |---|---|---|---|
 | `x86_64-unknown-linux-gnu` | `x86_64-linux-gnu.2.17` | **2.17** | CentOS 7 即 2.17，全覆盖国产发行版 |
@@ -455,6 +437,6 @@ tools/shot-to-png.js         BMP → PNG 转换（README 配图流水线）
 
 ## 十一、许可
 
-MIT License · Copyright (C) 2026 佛山市燊霖数智科技有限公司
+MIT License
 
 完整许可文本见 [`LICENSE`](LICENSE)。
